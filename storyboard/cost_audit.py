@@ -33,6 +33,28 @@ TOKEN_PRICES: dict[str, dict[str, float]] = {
         "cached_image_input": 2.50,
         "image_output": 40.00,
     },
+    "gemini-2.5-flash": {
+        "input": 0.30,
+        "cached_input": 0.075,
+        "output": 2.50,
+    },
+    "gemini-3.5-flash-lite": {
+        "input": 0.30,
+        "cached_input": 0.03,
+        "output": 2.50,
+    },
+    "gemini-2.5-flash-image": {
+        "text_input": 0.30,
+        "image_input": 0.30,
+        "cached_image_input": 0.075,
+        "image_output": 30.00,
+    },
+    "gemini-nano-banana-3": {
+        "text_input": 1.50,
+        "image_input": 1.50,
+        "cached_image_input": 0.375,
+        "image_output": 30.00,
+    },
 }
 
 # Used only when an image response omits token usage. Such rows are clearly
@@ -202,6 +224,8 @@ def _chat_cost(model: str, usage: dict[str, Any]) -> dict[str, Any]:
         return {"total_usd": None, "exact": False, "basis": "unpriced_model", "components": {}}
     prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    if not any(key in usage for key in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens")):
+        return {"total_usd": None, "exact": False, "basis": "usage_unavailable", "components": {}}
     details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     cached = int(details.get("cached_tokens") or 0)
     uncached = max(0, prompt - cached)
@@ -231,6 +255,20 @@ def _image_cost(model: str, usage: dict[str, Any], request: dict[str, Any]) -> d
             "image_output_usd": image_out * rates["image_output"] / 1_000_000,
         }
         exact = unclassified == 0
+        if "raw_usage_metadata" in usage:
+            raw = usage["raw_usage_metadata"]
+            exact = (
+                exact and combined_in == text_in + image_in > 0
+                and usage.get("output_tokens") == image_out > 0
+                and usage.get("total_tokens") == combined_in + image_out
+                and not raw.get("thoughtsTokenCount")
+                and not raw.get("cachedContentTokenCount")
+                and any(
+                    str(row.get("modality") or "").upper() == "IMAGE"
+                    for row in raw.get("candidatesTokensDetails") or []
+                    if isinstance(row, dict)
+                )
+            )
         if unclassified:
             components["unclassified_input_usd"] = None
         return {
@@ -253,6 +291,16 @@ def _image_cost(model: str, usage: dict[str, Any], request: dict[str, Any]) -> d
     }
 
 
+def redact_error(message: str | None) -> str | None:
+    if not message:
+        return message
+    for name, value in os.environ.items():
+        if name.endswith(("_API_KEY", "_TOKEN", "_SECRET")) and value.strip():
+            message = message.replace(value, "[REDACTED]")
+    return re.sub(r"(?i)((?:bearer\s+|[?&]key=|x-goog-api-key[:=]\s*))[^\s&,]+",
+                  r"\1[REDACTED]", message)
+
+
 def record_call(
     *,
     provider: str,
@@ -272,8 +320,12 @@ def record_call(
         return None
     request_data = _jsonable(request or {})
     usage_data = usage_dict(usage if usage is not None else response)
-    if provider == "openai" and status == "completed":
-        cost = _image_cost(model, usage_data, request_data) if endpoint.startswith("images.") else _chat_cost(model, usage_data)
+    if provider in ("openai", "gemini") and status == "completed":
+        cost = (
+            _image_cost(model, usage_data, request_data)
+            if (endpoint.startswith("images.") or ":generateContent" in endpoint)
+            else _chat_cost(model, usage_data)
+        )
     elif provider == "pollinations":
         cost = {"total_usd": 0.0, "exact": True, "basis": "free_provider", "components": {}}
     elif provider == "offline":
@@ -304,7 +356,7 @@ def record_call(
         "request": request_data,
         "usage": usage_data,
         "cost": cost,
-        "error": error,
+        "error": redact_error(error),
         "pricing_snapshot_date": PRICING_SNAPSHOT_DATE,
         "pricing_source": PRICING_SOURCE,
     }

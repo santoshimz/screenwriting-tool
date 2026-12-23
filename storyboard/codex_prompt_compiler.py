@@ -15,6 +15,11 @@ from typing import Any
 from storyboard.character_locks import resolve_face_visibility_lock
 from storyboard.generation_policy import dialogue_delivery_invariant, policy_block
 from storyboard.prepro_store import load_playbook, load_playbook_shared
+from storyboard.scene_continuity import (
+    build_scene_continuity_ledger,
+    get_sequence_master_plate,
+    resolve_safe_camera_framing,
+)
 
 COMPILER_ID = "codex-live-production-brief-v2"
 
@@ -584,6 +589,9 @@ def _scene_frame_cast(bundle: dict[str, Any], sequence_id: str, characters: dict
         if physical and not watching:
             observers = [cid for cid in observers if cid not in physical]
         frame = focus + [cid for cid in present if cid not in focus and cid not in observers]
+        if not focus and is_unpopulated_establishing(row):
+            # Draw the place, not the carried-over cast, even right after a populated beat.
+            frame = []
         if not frame and not remote and not is_unpopulated_establishing(row):
             # Nobody established yet ("They enter..."): compute's cast opens the scene.
             frame = list(opening)
@@ -784,6 +792,43 @@ def _required_named_depictions(
     ]
 
 
+def _scene_continuity_lock(bundle: dict[str, Any], shot: dict[str, Any], sequence: dict[str, Any]) -> str:
+    """Deterministic per-beat ledger locks; empty when the beat has nothing to enforce."""
+    sequence_id = str(shot.get("sequence_id") or "")
+    if not sequence_id:
+        return ""
+    try:
+        ledger = build_scene_continuity_ledger(bundle, sequence_id)
+    except Exception:
+        return ""
+    beat = (ledger.get("beats") or {}).get(str(shot.get("id") or "")) or {}
+    parts: list[str] = []
+    must_show = [_clean(v) for v in beat.get("must_show") or [] if _clean(v)]
+    must_not = [_clean(v) for v in beat.get("must_not_show") or [] if _clean(v)]
+    present = [_clean(v) for v in beat.get("present_silent_entities") or [] if _clean(v)]
+    absent = [_clean(v) for v in beat.get("absent_silent_entities") or [] if _clean(v)]
+    if must_show:
+        parts.append("MUST SHOW: " + "; ".join(must_show))
+    if must_not:
+        parts.append("MUST NOT SHOW: " + "; ".join(must_not))
+    if present:
+        parts.append(
+            "Silent background cast present (anonymous, no dialogue, keep their established look): "
+            + "; ".join(present)
+        )
+    if absent:
+        parts.append("Silent background cast NOT yet present or already gone: " + "; ".join(absent))
+    axis = _clean(ledger.get("camera_axis"))
+    if axis:
+        parts.append(f"Camera axis: {axis}; do not cross the line")
+    if _clean(shot.get("story_time")) or _clean(shot.get("time_grade")):
+        parts.append(
+            f"Story time {_clean(beat.get('story_time'))}: {_clean(beat.get('time_grade'))}; "
+            "lighting only moves forward from earlier beats of this scene"
+        )
+    return " | ".join(parts)
+
+
 def compile_codex_production_brief(
     bundle: dict[str, Any],
     shot: dict[str, Any],
@@ -860,6 +905,7 @@ def compile_codex_production_brief(
         )
     location = locations.get(str(shot.get("location_id") or "")) or {}
     sequence = sequences.get(str(shot.get("sequence_id") or "")) or {}
+    master_plate_rel = get_sequence_master_plate(bundle, str(shot.get("sequence_id") or ""))
     speaker = _clean(shot.get("speaker"))
     beat_id = _clean(shot.get("id"))
     beat_order = shot.get("beat_order") or shot.get("order") or ""
@@ -935,11 +981,24 @@ def compile_codex_production_brief(
     if look:
         style_text += f" Scene-specific look: {look}"
 
+    coverage_text = _clean(shot.get("coverage")) or "single"
+    framing = resolve_safe_camera_framing(
+        shot,
+        has_straight_on_master=bool(master_plate_rel)
+        or any(str(r.get("kind") or "") == "blocking" for r in reference_records),
+        has_reverse_plate=bool(
+            _clean(sequence.get("reverse_plate_path") or sequence.get("location_reverse_plate_path"))
+        ),
+    )
+    if framing["adjusted"]:
+        coverage_text = framing["safe_coverage"]
     composition = (
         f"{_clean(shot.get('shot_size')) or 'MS'} / {_clean(shot.get('angle')) or 'eye-level'} / "
-        f"{_clean(shot.get('movement')) or 'static'} / {_clean(shot.get('coverage')) or 'single'} / "
+        f"{_clean(shot.get('movement')) or 'static'} / {coverage_text} / "
         f"{shot.get('lens_mm') or 50}mm. {_clean(shot.get('blocking')) or 'Preserve motivated blocking and established screen direction.'}"
     )
+    if framing["adjusted"]:
+        composition += " " + framing["guidance"]
     planned_blocking = [
         _clean(value) for value in semantic_plan.get("blocking") or [] if _clean(value)
     ]
@@ -1055,6 +1114,9 @@ def compile_codex_production_brief(
     )
     if face_visibility_rows:
         sections.append(("Face visibility locks", " | ".join(face_visibility_rows)))
+    ledger_lock = _scene_continuity_lock(bundle, shot, sequence)
+    if ledger_lock:
+        sections.append(("Scene continuity ledger", ledger_lock))
     sections.append(("Performance", performance))
     set_dressing = []
     for row in semantic_plan.get("set_dressing") or []:

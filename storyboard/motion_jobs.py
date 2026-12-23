@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -15,9 +16,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from storyboard.cost_audit import audit_scope, build_report, finish_run, start_run
+from storyboard.cost_audit import AuditPersistenceError, audit_scope, build_report, finish_run, start_run
 from storyboard.generation_policy import atomic_json, utc_now
-from storyboard.prepro_store import assets_dir
+from storyboard.prepro_store import assets_dir, project_write_lock
 
 log = logging.getLogger(__name__)
 ACTIVE = ("queued", "running")
@@ -44,9 +45,10 @@ def _job_path(project_id: str, job_id: str) -> Path:
 
 def env_max_usd() -> float:
     try:
-        return float(os.environ.get("PREPRO_MOTION_MAX_USD_PER_RUN") or DEFAULT_MAX_USD)
+        limit = float(os.environ.get("PREPRO_MOTION_MAX_USD_PER_RUN") or DEFAULT_MAX_USD)
+        return limit if math.isfinite(limit) and limit >= 0 else 0.0
     except ValueError:
-        return DEFAULT_MAX_USD
+        return 0.0
 
 
 def read_job(project_id: str, job_id: str) -> dict[str, Any]:
@@ -87,9 +89,9 @@ def active_job(project_id: str) -> dict[str, Any] | None:
 
 def create_job(project_id: str, beat_ids: list[str], *, overrides: dict[str, str] | None = None, notes: dict[str, str] | None = None,
                auto_approve: bool = False, max_usd: float | None = None, estimate_usd: float | None = None) -> dict[str, Any]:
-    if active_job(project_id):
-        raise RuntimeError("A motion job is already running for this project; cancel it or wait.")
-    cap = min(float(max_usd), env_max_usd()) if max_usd else env_max_usd()
+    if max_usd is not None and (not math.isfinite(float(max_usd)) or float(max_usd) < 0):
+        raise ValueError("Motion budget must be finite and nonnegative")
+    cap = min(float(max_usd), env_max_usd()) if max_usd is not None else env_max_usd()
     job = {
         "job_id": "motion_" + uuid.uuid4().hex[:16],
         "project_id": project_id,
@@ -106,7 +108,11 @@ def create_job(project_id: str, beat_ids: list[str], *, overrides: dict[str, str
         "current": None,
         "created_at": utc_now(),
     }
-    _write(project_id, job)
+    # Reserve the job before another request can observe an idle project.
+    with project_write_lock(project_id):
+        if active_job(project_id):
+            raise RuntimeError("A motion job is already running for this project; cancel it or wait.")
+        _write(project_id, job)
     enqueue(project_id, job["job_id"])
     return job
 
@@ -157,9 +163,27 @@ def run_job(project_id: str, job_id: str) -> dict[str, Any]:
             break
         try:
             next_cost = float(estimate(project_id, [beat_id])["totals"]["estimated_usd"])
-        except Exception:  # noqa: BLE001 - estimation problems surface in render_beat
-            next_cost = 0.0
-        if _spent(project_id, run_id) + next_cost > float(job.get("max_usd") or env_max_usd()):
+            if not math.isfinite(next_cost) or next_cost < 0:
+                raise ValueError("Invalid motion cost estimate")
+        except Exception as exc:  # noqa: BLE001 - fail closed when cost cannot be estimated
+            log.warning("motion beat %s cost estimate failed: %s", beat_id, exc)
+            job = _update(
+                project_id,
+                job_id,
+                failed={**(job.get("failed") or {}), beat_id: f"estimate failed: {exc}"[:500]},
+                current=None,
+                spent_usd=round(_spent(project_id, run_id), 4),
+            )
+            final = "budget_stopped"
+            break
+        max_cap = float(job["max_usd"]) if job.get("max_usd") is not None else env_max_usd()
+        totals = build_report(project_id, run_id)["totals"]
+        if totals["unknown_cost_calls"]:
+            final = "budget_stopped"
+            _update(project_id, job_id, status=final, current=None,
+                    error="Previous call costs are unknown. Check provider billing before continuing.")
+            break
+        if not math.isfinite(max_cap) or totals["reported_usd"] + next_cost > max_cap:
             final = "budget_stopped"
             break
         job = _update(project_id, job_id, current=beat_id)
@@ -170,6 +194,12 @@ def run_job(project_id: str, job_id: str) -> dict[str, Any]:
                             should_cancel=cancelled)
             job = _update(project_id, job_id, done=[*job.get("done", []), beat_id], current=None,
                           spent_usd=round(_spent(project_id, run_id), 4))
+        except AuditPersistenceError as exc:
+            final = "failed"
+            job = _update(project_id, job_id, status=final, current=None,
+                          failed={**job.get("failed", {}), beat_id: f"Audit failed: {exc}"[:500]},
+                          error="Motion stopped because spending could not be recorded.")
+            break
         except MotionCancelled:
             final = "cancelled"
             break
@@ -182,8 +212,10 @@ def run_job(project_id: str, job_id: str) -> dict[str, Any]:
     _cancelled.discard((project_id, job_id))
     try:
         finish_run(project_id, run_id, status=final)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:
+        log.exception("Could not finalize motion audit %s", run_id)
+        final = "failed"
+        _update(project_id, job_id, status=final, error=f"Audit finalization failed: {exc}"[:500])
     return _update(project_id, job_id, status=final, current=None, finished_at=utc_now(), spent_usd=round(_spent(project_id, run_id), 4))
 
 

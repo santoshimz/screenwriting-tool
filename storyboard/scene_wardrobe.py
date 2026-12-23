@@ -32,7 +32,7 @@ def is_continued_scene(seq: dict[str, Any]) -> bool:
         return True
     text = " ".join(
         str(seq.get(key) or "")
-        for key in ("source_scene_heading", "scene_heading_base", "default_scene_heading")
+        for key in ("source_scene_heading", "scene_heading", "scene_heading_base", "default_scene_heading")
     )
     tods = {str(seq.get(key) or "").upper() for key in ("tod", "heading_tod")}
     return "CONTINUOUS" in tods or bool(
@@ -53,23 +53,67 @@ def synchronize_continued_wardrobe_sequences(
     first segment's exact effective costume wins. A wardrobe plate is inherited too.
     """
     rows = [dict(seq) for seq in sequences]
+    for row in rows:
+        if "wardrobe_kit" in row:
+            row["wardrobe_kit"] = copy.deepcopy(row["wardrobe_kit"])
     chars = {str(c.get("id") or ""): c for c in characters if c.get("id")}
-    by_id = {str(seq.get("id") or ""): seq for seq in rows if seq.get("id")}
+    ids = [str(seq.get("id") or f"sequence_{index + 1}") for index, seq in enumerate(rows)]
+    index_by_id = {str(seq.get("id") or ""): index for index, seq in enumerate(rows) if seq.get("id")}
 
-    for index, seq in enumerate(rows):
-        sid = str(seq.get("id") or f"sequence_{index + 1}")
+    def _raw_parent_idx(idx: int) -> int | None:
+        seq = rows[idx]
+        sid = ids[idx]
         explicit_parent = str(seq.get("continued_from_sequence_id") or "").strip()
-        previous = rows[index - 1] if index else None
-        parent = by_id.get(explicit_parent) if explicit_parent else previous
-        continued = bool(parent) and (bool(explicit_parent) or is_continued_scene(seq))
-        if not continued:
+        if explicit_parent:
+            if explicit_parent == sid:
+                return None
+            return index_by_id.get(explicit_parent)
+        if idx > 0 and is_continued_scene(seq):
+            return idx - 1
+        return None
+
+    resolved: dict[int, tuple[int, int | None]] = {}
+    for idx in range(len(rows)):
+        parent_idx = _raw_parent_idx(idx)
+        if parent_idx is None:
+            resolved[idx] = (idx, None)
+            continue
+        chain = [idx]
+        visited = {idx: 0}
+        cur: int | None = parent_idx
+        while cur is not None:
+            if cur in visited:
+                cycle = chain[visited[cur]:]
+                root_idx = min(cycle)
+                resolved[idx] = (root_idx, None if idx == root_idx else parent_idx)
+                break
+            visited[cur] = len(chain)
+            chain.append(cur)
+            cur = _raw_parent_idx(cur)
+        else:
+            resolved[idx] = (chain[-1], parent_idx)
+
+    depths: dict[int, int] = {}
+
+    def _depth(idx: int) -> int:
+        if idx not in depths:
+            _, parent_idx = resolved[idx]
+            depths[idx] = 0 if parent_idx is None else _depth(parent_idx) + 1
+        return depths[idx]
+
+    for index in sorted(range(len(rows)), key=lambda i: (_depth(i), i)):
+        seq = rows[index]
+        sid = ids[index]
+        root_idx, parent_idx = resolved[index]
+        if parent_idx is None:
             seq["wardrobe_continuity_id"] = sid
             seq.pop("wardrobe_continued_from", None)
             seq.pop("wardrobe_inherited_character_ids", None)
             continue
 
-        parent_id = str(parent.get("id") or "")
-        group_id = str(parent.get("wardrobe_continuity_id") or parent_id)
+        parent = rows[parent_idx]
+        parent_id = ids[parent_idx]
+        group_id = ids[root_idx]
         seq["wardrobe_continuity_id"] = group_id
         seq["wardrobe_continued_from"] = parent_id
 
@@ -94,7 +138,7 @@ def synchronize_continued_wardrobe_sequences(
 
         for key in ("wardrobe_day_id", "wardrobe_kit", "wardrobe_plate_path"):
             if parent.get(key) not in (None, "", {}, []):
-                seq[key] = parent[key]
+                seq[key] = copy.deepcopy(parent[key]) if key == "wardrobe_kit" else parent[key]
     return rows
 
 

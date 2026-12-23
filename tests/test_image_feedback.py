@@ -96,7 +96,7 @@ class ImageFeedbackTest(unittest.TestCase):
         self.assertEqual(beat["neighbours"]["previous"]["id"], "beat_001")
         self.assertEqual(beat["neighbours"]["previous"]["image_path"], str(source / "beat_001.png"))
         self.assertEqual(beat["neighbours"]["next"]["id"], "beat_003")
-        self.assertTrue(beat["neighbours"]["next"]["image_path"].endswith("shots/beat_003/selected.png"))
+        self.assertTrue(Path(beat["neighbours"]["next"]["image_path"]).as_posix().endswith("shots/beat_003/selected.png"))
 
     def test_refresh_brief_tracks_saved_feedback(self) -> None:
         image_feedback.save_feedback(PID, "beat_001", "fix", ["likeness"], "wrong face")

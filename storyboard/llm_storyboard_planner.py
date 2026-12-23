@@ -14,6 +14,12 @@ from typing import Any
 
 from storyboard.cost_audit import AuditPersistenceError, record_call
 from storyboard.generation_policy import atomic_json, sha256_file, sha256_text, utc_now
+from storyboard.llm_client import (
+    DEFAULT_GEMINI_TEXT_MODEL,
+    build_chat_client,
+    is_schema_bad_request,
+    resolve_llm_provider,
+)
 from storyboard.offline_mode import offline_mode
 from storyboard.prepro_store import load_playbook
 
@@ -30,7 +36,21 @@ def planner_enabled() -> bool:
     return value not in {"0", "false", "no", "off", "disabled"}
 
 
-def planner_model() -> str:
+def planner_provider() -> str:
+    return resolve_llm_provider()
+
+
+def planner_model(provider: str | None = None) -> str:
+    prov = (provider or planner_provider()).strip().lower()
+    if prov == "gemini":
+        return (
+            (
+                os.environ.get("GEMINI_PLANNER_MODEL")
+                or os.environ.get("GEMINI_VERIFY_MODEL")
+                or DEFAULT_GEMINI_TEXT_MODEL
+            ).strip()
+            or DEFAULT_GEMINI_TEXT_MODEL
+        )
     return (
         os.environ.get("OPENAI_STORYBOARD_PLANNER_MODEL")
         or os.environ.get("OPENAI_VERIFY_MODEL")
@@ -279,7 +299,8 @@ def plan_storyboard_beat(project_id: str, bundle: dict[str, Any], shot: dict[str
     context = build_planner_context(project_id, bundle, shot, base_prompt)
     playbook = load_playbook("llm_storyboard_planner.json")
     system_prompt = str(playbook.get("system_prompt") or "").strip()
-    model = planner_model()
+    provider = planner_provider()
+    model = planner_model(provider)
     context_hash = sha256_text(json.dumps({"planner_id": PLANNER_ID, "model": model, "system": system_prompt, "context": context}, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     cache_path = assets_dir(project_id) / "shots" / str(shot.get("id")) / "planning" / f"{context_hash}.json"
     if cache_path.is_file():
@@ -288,34 +309,47 @@ def plan_storyboard_beat(project_id: str, bundle: dict[str, Any], shot: dict[str
         cached["cache_path"] = str(cache_path)
         return cached
 
-    request = {"model": model, "system_prompt": system_prompt, "context": context, "response_format": {"type": "json_schema", "json_schema": {"name": "storyboard_semantic_plan", "strict": True, "schema": PLAN_SCHEMA}}}
-    base = {"planner_id": PLANNER_ID, "status": "disabled", "model": model, "context_sha256": context_hash, "request": request, "raw_response": None, "plan": {}, "error": None, "created_at": utc_now(), "cache_path": str(cache_path)}
+    request = {"provider": provider, "model": model, "system_prompt": system_prompt, "context": context, "response_format": {"type": "json_schema", "json_schema": {"name": "storyboard_semantic_plan", "strict": True, "schema": PLAN_SCHEMA}}}
+    base = {"planner_id": PLANNER_ID, "provider": provider, "status": "disabled", "model": model, "context_sha256": context_hash, "request": request, "raw_response": None, "plan": {}, "error": None, "created_at": utc_now(), "cache_path": str(cache_path)}
     if not planner_enabled():
         return base
     if offline_mode():
         return {**base, "status": "offline", "error": "SCRIPTBOX_OFFLINE=1; planner not called"}
-    key = (os.environ.get("OPENAI_API_KEY") or "").strip()
-    if not key:
-        return {**base, "status": "unavailable", "error": "OPENAI_API_KEY is not configured"}
+    if provider not in ("openai", "gemini"):
+        return {**base, "status": "unavailable", "error": "OPENAI_API_KEY / GEMINI_API_KEY is not configured"}
     try:
-        from openai import OpenAI
-
-        response = OpenAI(api_key=key).chat.completions.create(
-            model=model,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
-            response_format=request["response_format"],
-            max_completion_tokens=int(os.environ.get("OPENAI_STORYBOARD_PLANNER_MAX_TOKENS", "3500")),
-        )
+        client = build_chat_client(provider)
+        create_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
+            "response_format": request["response_format"],
+        }
+        if provider == "gemini":
+            max_tok = int(os.environ.get("GEMINI_STORYBOARD_PLANNER_MAX_TOKENS", "4096"))
+            create_kwargs["max_tokens"] = max_tok
+            token_audit_key = "max_tokens"
+        else:
+            max_tok = int(os.environ.get("OPENAI_STORYBOARD_PLANNER_MAX_TOKENS", "3500"))
+            create_kwargs["max_completion_tokens"] = max_tok
+            token_audit_key = "max_completion_tokens"
+        try:
+            response = client.chat.completions.create(**create_kwargs)
+        except Exception as exc:
+            if provider == "gemini" and is_schema_bad_request(exc):
+                create_kwargs["response_format"] = {"type": "json_object"}
+                response = client.chat.completions.create(**create_kwargs)
+            else:
+                raise
         record_call(
-            provider="openai",
+            provider=provider,
             endpoint="chat.completions",
             model=model,
             status="completed",
             response=response,
             request={
                 "planner_id": PLANNER_ID,
-                "response_format": "json_schema",
-                "max_completion_tokens": int(os.environ.get("OPENAI_STORYBOARD_PLANNER_MAX_TOKENS", "3500")),
+                "response_format": create_kwargs["response_format"].get("type", "json_schema"),
+                token_audit_key: max_tok,
                 "context_sha256": context_hash,
             },
         )
@@ -328,7 +362,7 @@ def plan_storyboard_beat(project_id: str, bundle: dict[str, Any], shot: dict[str
         raise
     except Exception as exc:
         record_call(
-            provider="openai",
+            provider=provider,
             endpoint="chat.completions",
             model=model,
             status="error",

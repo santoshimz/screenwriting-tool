@@ -233,7 +233,7 @@ def api_seedance_assets(
     """Asset IDs of authorised real-person portraits registered in the BytePlus console."""
     pid = _pid(project_id)
     from storyboard.generation_policy import utc_now
-    from storyboard.prepro_store import read_bundle, write_bundle
+    from storyboard.prepro_store import project_write_lock, read_bundle, write_bundle
 
     ids = []
     for raw in body.face:
@@ -242,14 +242,16 @@ def api_seedance_assets(
             raise HTTPException(status_code=400, detail=f"Invalid asset id: {raw[:40]}")
         if value:
             ids.append(value)
-    bundle = read_bundle(pid)
-    for c in (bundle.get("bible") or {}).get("characters") or []:
-        if c.get("id") == character_id:
-            c["seedance_assets"] = {"face": ids, "updated_at": utc_now()} if ids else {}
-            break
-    else:
-        raise HTTPException(status_code=404, detail="Character not found.")
-    write_bundle(pid, bundle)
+
+    with project_write_lock(pid):
+        bundle = read_bundle(pid)
+        for c in (bundle.get("bible") or {}).get("characters") or []:
+            if c.get("id") == character_id:
+                c["seedance_assets"] = {"face": ids, "updated_at": utc_now()} if ids else {}
+                break
+        else:
+            raise HTTPException(status_code=404, detail="Character not found.")
+        write_bundle(pid, bundle)
     return _character_payload(pid, character_id)
 
 

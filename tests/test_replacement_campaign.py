@@ -305,7 +305,12 @@ class FrozenReplacementCampaignTests(unittest.TestCase):
         outside = self.base / "outside"
         outside.mkdir()
         evidence = self.campaign.root / "evidence"
-        evidence.symlink_to(outside, target_is_directory=True)
+        try:
+            evidence.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
         with self.assertRaisesRegex(ValueError, "symlinks"):
             self.campaign.record_review(self.write_report(), run_id="owner")
         self.assertEqual(list(outside.iterdir()), [])

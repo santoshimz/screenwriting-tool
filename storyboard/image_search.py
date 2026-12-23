@@ -153,13 +153,15 @@ def _host_is_public(hostname: str) -> bool:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror:
         return False
+    if not infos:
+        return False
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             return False
-        if (
+        if not ip.is_global or (
             ip.is_private
             or ip.is_loopback
             or ip.is_link_local
@@ -171,14 +173,24 @@ def _host_is_public(hostname: str) -> bool:
     return True
 
 
-def download_public_image(url: str, *, max_bytes: int = 12 * 1024 * 1024) -> bytes:
-    """Fetch an image from a public http(s) URL with basic SSRF guards."""
-    require_online("Image download")
+def _validate_public_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Only http(s) image URLs are allowed.")
     if not parsed.hostname or not _host_is_public(parsed.hostname):
         raise ValueError("Image host is not allowed.")
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_public_image(url: str, *, max_bytes: int = 12 * 1024 * 1024) -> bytes:
+    """Fetch an image from a public http(s) URL with basic SSRF guards."""
+    require_online("Image download")
+    _validate_public_url(url)
     req = urllib.request.Request(
         url,
         headers={
@@ -186,8 +198,9 @@ def download_public_image(url: str, *, max_bytes: int = 12 * 1024 * 1024) -> byt
             "Accept": "image/*,*/*;q=0.8",
         },
     )
+    opener = urllib.request.build_opener(_PublicRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with opener.open(req, timeout=30) as resp:
             chunks: list[bytes] = []
             total = 0
             while True:

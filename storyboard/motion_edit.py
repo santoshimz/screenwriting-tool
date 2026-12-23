@@ -70,6 +70,8 @@ def clean_edit(changes: dict[str, Any]) -> dict[str, Any]:
             if value not in SUBTITLE_CHOICES:
                 raise EditError(f"subtitles must be one of {', '.join(SUBTITLE_CHOICES)}")
         elif value is not None:
+            if isinstance(value, bool):
+                raise EditError(f"{key} must be a number")
             try:
                 value = round(float(value), 2)
             except (TypeError, ValueError):
@@ -179,7 +181,10 @@ def subtitle_window(record: dict[str, Any], duration_s: float) -> tuple[float, f
     edit = effective_edit(record)
     if edit["subtitles"] == "off":
         return None
-    start_floor, end_cap = float(edit["trim_in_s"]), max(0.5, duration_s - float(edit["trim_out_s"]))
+    trim_in = min(max(0.0, float(edit["trim_in_s"])), max(0.0, duration_s - 0.5))
+    trim_out = min(max(0.0, float(edit["trim_out_s"])), max(0.0, duration_s - trim_in - 0.5))
+    start_floor = trim_in
+    end_cap = max(start_floor, min(duration_s, duration_s - trim_out))
     if edit["subtitles"] == "custom" and edit["sub_start_s"] is not None and edit["sub_end_s"] is not None:
         start, end = float(edit["sub_start_s"]), float(edit["sub_end_s"])
     elif record.get("speech_window"):

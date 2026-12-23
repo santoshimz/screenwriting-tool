@@ -184,6 +184,33 @@ class WardrobeCatalogTests(unittest.TestCase):
         self.assertEqual(assignment["tryon_status"], "ready")
         self.assertEqual(assignment["tryon_path"], f"wardrobe/tryons/{key}.png")
 
+    def test_replaced_garment_does_not_recover_an_obsolete_fitting(self) -> None:
+        from storyboard.wardrobe import generate_item_image, generate_tryon_image
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("storyboard.prepro_store.assets_dir", return_value=Path(tmp)),
+            patch("storyboard.image_providers.generate_with_fallback", return_value=(b"image", "openai", [])),
+        ):
+            face = Path(tmp) / "likeness/char_leo/ref.png"
+            face.parent.mkdir(parents=True)
+            face.write_bytes(b"actor")
+            bundle = ensure_wardrobe_catalog(self._bundle())
+            wid = bundle["wardrobe"]["items"][0]["id"]
+            bundle, _ = generate_item_image("project", bundle, wid)
+            bundle, original = generate_tryon_image("project", bundle, "seq_1", "char_leo")
+            bundle, _ = generate_item_image("project", bundle, wid, force=True)
+            self.assertTrue((Path(tmp) / original["path"]).is_file())
+            recovered = reconcile_generated_assets("project", bundle)
+            self.assertFalse(recovered["wardrobe"]["tryons"])
+            for scene in recovered["sequences"]["sequences"]:
+                self.assertNotIn("tryon_path", scene["wardrobe_assignments"]["char_leo"])
+            recovered, updated = generate_tryon_image("project", recovered, "seq_1", "char_leo")
+            self.assertNotEqual(original["path"], updated["path"])
+            recovered["wardrobe"]["tryons"] = []
+            restored = reconcile_generated_assets("project", recovered)
+            self.assertEqual(restored["wardrobe"]["tryons"][0]["path"], updated["path"])
+
     def test_active_character_tryon_precedes_likeness_reference(self) -> None:
         bundle = ensure_wardrobe_catalog(self._bundle())
         seq = bundle["sequences"]["sequences"][0]
@@ -2056,6 +2083,180 @@ class StoryPackTests(unittest.TestCase):
         self.assertTrue(family.startswith("Family dinner"))
         self.assertTrue(date.startswith("Intimate two-top"))
         self.assertTrue(cabin.startswith("Car cabin"))
+
+
+class LikenessPipelineFixesTests(unittest.TestCase):
+    def test_repair_mode_and_policy_survive_openai_prompt_cap(self) -> None:
+        from storyboard.codex_prompt_compiler import compile_codex_production_brief
+        from storyboard.generation_policy import provider_request
+
+        bundle = {
+            "bible": {
+                "characters": [
+                    {"id": "char_a", "name": "ALICE", "likeness_paths": ["likeness/char_a/a.png"]}
+                ],
+                "locations": [{"id": "loc_1", "canonical_name": "CAFE", "visual_desc": "Quiet cafe"}],
+            },
+            "sequences": {
+                "sequences": [
+                    {
+                        "id": "seq_1",
+                        "scene_heading": "INT. CAFE - DAY",
+                        "tod": "DAY",
+                        "character_ids": ["char_a"],
+                    }
+                ]
+            },
+            "shot_plan": {
+                "shots": [
+                    {
+                        "id": "beat_001",
+                        "sequence_id": "seq_1",
+                        "beat_order": 1,
+                        "location_id": "loc_1",
+                        "character_ids": ["char_a"],
+                        "speaker": "ALICE",
+                        "dialogue": "We need to leave now.",
+                        "action": "ALICE leans across the table.",
+                    }
+                ]
+            },
+            "aesthetic": {},
+        }
+        shot = bundle["shot_plan"]["shots"][0]
+        compiled = compile_codex_production_brief(
+            bundle,
+            shot,
+            "base prompt",
+            [{"role": "authoritative exact face identity for ALICE", "relative_path": "likeness/char_a/a.png"}],
+        )
+        base_prompt = compiled["prompt"]
+        repair_section = "\n\nREPAIR MODE\nVerifier repair constraints:\n- likeness: Match ALICE reference."
+        policy_marker = policy_block()
+        head, tail = base_prompt.split(policy_marker, 1)
+        working = head + repair_section + policy_marker + tail
+        with patch.dict("os.environ", {"OPENAI_IMAGE_PROMPT_MAX_CHARS": ""}, clear=False):
+            os.environ.pop("OPENAI_IMAGE_PROMPT_MAX_CHARS", None)
+            req = provider_request("openai", working, 1)
+        self.assertFalse(req["prompt_was_truncated"])
+        self.assertIn("REPAIR MODE", req["prompt"])
+        self.assertIn("- FRAMING:", req["prompt"])
+        self.assertIn("- TEXT:", req["prompt"])
+
+    def test_input_fidelity_applies_to_all_gpt_image_models(self) -> None:
+        from storyboard.generation_policy import provider_request
+
+        with patch.dict(
+            "os.environ",
+            {"OPENAI_IMAGE_MODEL": "gpt-image-1", "OPENAI_IMAGE_INPUT_FIDELITY": "high"},
+            clear=False,
+        ):
+            req = provider_request("openai", "test prompt", 2)
+        self.assertEqual(req["endpoint"], "images.edit")
+        self.assertEqual(req["input_fidelity"], "high")
+
+    def test_three_characters_with_tryons_preserve_all_face_identities(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for rel in (
+                "likeness/c1/a.png",
+                "likeness/c2/a.png",
+                "likeness/c3/a.png",
+                "wardrobe/tryons/t1.png",
+                "wardrobe/tryons/t2.png",
+                "wardrobe/tryons/t3.png",
+                "shots/beat_001/selected.png",
+                "shots/beat_002/pending.png",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x" * 2048)
+
+            cids = ["c1", "c2", "c3"]
+            bundle = {
+                "bible": {
+                    "characters": [
+                        {"id": cid, "name": f"CHAR{i}", "likeness_paths": [f"likeness/{cid}/a.png"]}
+                        for i, cid in enumerate(cids, start=1)
+                    ],
+                    "locations": [],
+                },
+                "sequences": {
+                    "sequences": [
+                        {
+                            "id": "seq_1",
+                            "character_ids": cids,
+                            "wardrobe_plate_paths_by_character": {
+                                cid: f"wardrobe/tryons/t{i}.png" for i, cid in enumerate(cids, start=1)
+                            },
+                        }
+                    ]
+                },
+                "shot_plan": {
+                    "shots": [
+                        {
+                            "id": "beat_001",
+                            "sequence_id": "seq_1",
+                            "beat_order": 1,
+                            "character_ids": cids,
+                            "action": "CHAR1, CHAR2, CHAR3 meet.",
+                        },
+                        {
+                            "id": "beat_002",
+                            "sequence_id": "seq_1",
+                            "beat_order": 2,
+                            "character_ids": cids,
+                            "speaker": "CHAR1",
+                            "action": "CHAR1 speaks to CHAR2 and CHAR3.",
+                        },
+                    ]
+                },
+                "aesthetic": {},
+            }
+            shot = bundle["shot_plan"]["shots"][1]
+            with patch("storyboard.prepro_store.assets_dir", return_value=root):
+                initial_refs = load_generation_reference_records(
+                    "project", bundle, shot, semantic_plan={"active_character_ids": cids}
+                )
+            self.assertEqual(len(initial_refs), 5)
+            initial_paths = [row["relative_path"] for row in initial_refs]
+            for cid in cids:
+                self.assertIn(f"likeness/{cid}/a.png", initial_paths)
+
+            primary = {
+                "bytes": b"p" * 2048,
+                "role": "PRIMARY REPAIR SOURCE",
+                "relative_path": "shots/beat_002/pending.png",
+                "kind": "repair_primary",
+            }
+            repair_refs = _bounded_reference_records(initial_refs, primary, 5)
+            self.assertEqual(len(repair_refs), 5)
+            repair_paths = [row["relative_path"] for row in repair_refs]
+            for cid in cids:
+                self.assertIn(f"likeness/{cid}/a.png", repair_paths)
+
+    def test_negative_continuity_disclaimer_never_fools_missing_likeness_guard(self) -> None:
+        results = [
+            {
+                "id": "v_likeness",
+                "category": "likeness",
+                "required": True,
+                "pass": False,
+                "notes": "face mismatch",
+            }
+        ]
+        metadata = {
+            "status": "completed",
+            "reference_roles": [
+                "binding accepted continuity frame (never use as face identity or grooming authority; "
+                "authoritative likeness and text grooming locks win)",
+                "authoritative virtual try-on wardrobe plate for CHAR1: use the separate likeness reference for face identity",
+            ],
+        }
+        self.assertEqual(
+            _verification_non_retry_reason(results, metadata),
+            "likeness_reference_missing",
+        )
 
 
 if __name__ == "__main__":

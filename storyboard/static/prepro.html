@@ -469,6 +469,24 @@
     .voice-consent label { display: flex; gap: 0.4rem; align-items: flex-start; }
     .voice-box .row { gap: 0.4rem; }
     .voice-box input[type="text"] { min-width: 0; }
+    .profile-box {
+      margin-top: 0.85rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--line);
+      display: grid;
+      gap: 0.5rem;
+    }
+    .profile-box h4 { margin: 0; font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+    .profile-badge { font-size: 0.7rem; padding: 0.1rem 0.45rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+    .profile-badge.ready { color: #1f7a3d; border-color: #9fd3b0; background: #eef9f1; }
+    .profile-badge.warn { color: #8a5a00; border-color: #e8cf94; background: #fff8e6; }
+    .profile-summary { margin: 0; font-size: 0.78rem; color: var(--muted); line-height: 1.4; }
+    .profile-views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.45rem; }
+    .profile-view { border: 1px solid var(--line); border-radius: 8px; padding: 0.35rem; background: #fff; display: grid; gap: 0.3rem; }
+    .profile-view img { width: 100%; aspect-ratio: 3/4; object-fit: cover; border-radius: 5px; background: #f3f5f8; }
+    .profile-view-empty { width: 100%; aspect-ratio: 3/4; border-radius: 5px; border: 1px dashed var(--line); display: grid; place-items: center; font-size: 0.72rem; color: var(--muted); text-align: center; padding: 0.25rem; }
+    .profile-view-meta { display: flex; align-items: center; justify-content: space-between; gap: 0.25rem; font-size: 0.72rem; color: var(--muted); }
+    .profile-view-meta button { padding: 0.12rem 0.38rem; font-size: 0.7rem; }
     .motion-settings { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; }
     .motion-job { border: 1px solid var(--line); border-radius: 9px; padding: 0.7rem 0.85rem; background: #fff; margin: 0.8rem 0; }
     .motion-job progress { width: 100%; }
@@ -1360,6 +1378,17 @@
       }
 
       try {
+        if (document.getElementById('genAnchorsFirst')?.checked) {
+          const { shot_ids } = await postJson(withPid('/api/prepro/generation-order'), {
+            shot_ids: targets.map(shot => shot.id),
+          });
+          const ranks = new Map(shot_ids.map((id, index) => [id, index]));
+          if (shot_ids.length !== targets.length || ranks.size !== targets.length ||
+              targets.some(shot => !ranks.has(shot.id))) {
+            throw new Error('Shot selection changed. Refresh before generating.');
+          }
+          targets.sort((a, b) => ranks.get(a.id) - ranks.get(b.id));
+        }
         for (const shot of targets) {
           const order = shot.beat_order || (DATA.shots || []).indexOf(shot) + 1;
           const action = String(shot.action || shot.dialogue || '').replace(/\s+/g, ' ').trim();
@@ -1418,6 +1447,9 @@
           generationEvent(`Beat ${order} ${validation} via ${providerUsed}.`, out.accepted ? 'success' : '');
           updateGenerationProgress(completed, targets.length, `Beat ${order} ${validation} via ${providerUsed}`);
         }
+      } catch (err) {
+        failed++;
+        generationEvent(String(err.message || err), 'error');
       } finally {
         if (generationAuditRunId) {
           try {
@@ -1891,6 +1923,100 @@
       });
     }
 
+    function profileBoxHtml(c) {
+      const p = c.profile || {};
+      const views = p.views || {};
+      const urls = p.view_urls || {};
+      const hasPhoto = (c.likeness_urls || []).length > 0;
+      const hasViews = Object.keys(urls).length > 0;
+      const status = p.status || '';
+      const modeLabel = p.mode === 'photo_anchored' ? 'Photo-anchored' : p.mode === 'script_to_face' ? 'Script-to-face' : (hasPhoto ? 'Photo-anchored' : 'Script-to-face');
+      let badge = '<span class="profile-badge">not generated</span>';
+      if (p.stale) badge = '<span class="profile-badge warn">stale — photo changed</span>';
+      else if (status === 'approved') badge = '<span class="profile-badge ready">approved</span>';
+      else if (status === 'pending_review') badge = '<span class="profile-badge warn">pending review</span>';
+      const labels = [
+        ['front', 'Front'],
+        ['three_quarter', '3/4'],
+        ['profile', 'Profile'],
+      ];
+      const strip = labels.map(([key, label]) => {
+        const url = urls[key];
+        const info = views[key] || {};
+        const vPill = url
+          ? (info.verified ? '<span style="color:#1f7a3d">verified</span>' : '<span style="color:#8a5a00">check</span>')
+          : '';
+        const regenDisabled = (p.mode === 'script_to_face' || (!hasPhoto && !p.mode)) && key !== 'front' && !urls.front ? 'disabled' : '';
+        return `
+          <div class="profile-view">
+            ${url ? `<img src="${esc(assetUrl(url))}" alt="${esc(c.name || c.id)} ${label} profile" />` : `<div class="profile-view-empty">${label}</div>`}
+            <div class="profile-view-meta">
+              <span>${label}${vPill ? ' · ' + vPill : ''}</span>
+              <button type="button" class="btn-profile-regen-view" data-view="${key}" title="Generate ${label} view" ${regenDisabled}>↻</button>
+            </div>
+          </div>`;
+      }).join('');
+      const summary = (p.spec || {}).summary || '';
+      return `
+        <div class="profile-box">
+          <h4>Character profile ${badge} <span class="profile-badge">${esc(modeLabel)}</span></h4>
+          ${summary ? `<p class="profile-summary">${esc(summary)}</p>` : `<p class="profile-summary">Generate clean Front, 3/4, and Profile studio references${hasPhoto ? ' from the uploaded photo' : ' from script notes'}.</p>`}
+          <div class="profile-views">${strip}</div>
+          <div class="row">
+            <button type="button" class="primary btn-profile-generate">${hasViews ? 'Regenerate all' : 'Generate profile'}</button>
+            ${status === 'pending_review' && hasViews && !p.stale ? `<button type="button" class="btn-profile-approve" data-revision="${esc(p.revision || '')}">Approve profile</button>` : ''}
+            ${hasViews || status ? '<button type="button" class="danger btn-profile-delete">Clear</button>' : ''}
+          </div>
+        </div>`;
+    }
+
+    function bindProfileBox(card, cid, cname) {
+      const q = `&character_id=${encodeURIComponent(cid)}`;
+      const runProfile = async (label, btn, fn) => {
+        if (btn) { btn.disabled = true; }
+        setStatus(`${label} for ${cname || cid}…`);
+        try {
+          const out = await fn();
+          DATA.characters = out.characters;
+          if (out.wardrobe) DATA.wardrobe = out.wardrobe;
+          if (out.sequences) DATA.sequences = out.sequences;
+          assetBust = Date.now();
+          setStatus(`${label} done`);
+          renderCast();
+        } catch (err) {
+          setStatus(String(err.message || err));
+          if (btn) btn.disabled = false;
+        }
+      };
+      card.querySelector('.btn-profile-generate')?.addEventListener('click', (e) => {
+        const btn = e.currentTarget;
+        runProfile('Generating character profile', btn, () =>
+          postJson(withPid('/api/prepro/character/profile/generate') + q, { mode: 'auto', provider: DATA.selected_image_model || undefined, force: true })
+        );
+      });
+      card.querySelectorAll('.btn-profile-regen-view').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const view = btn.dataset.view;
+          if (!view) return;
+          runProfile(`Generating ${view} profile view`, btn, () =>
+            postJson(withPid('/api/prepro/character/profile/generate') + q, { mode: 'auto', provider: DATA.selected_image_model || undefined, views: [view] })
+          );
+        });
+      });
+      card.querySelector('.btn-profile-approve')?.addEventListener('click', (e) => {
+        const revision = encodeURIComponent(e.currentTarget.dataset.revision);
+        runProfile('Approving character profile', e.currentTarget, () =>
+          postJson(withPid('/api/prepro/character/profile/approve') + q + '&revision=' + revision, {})
+        );
+      });
+      card.querySelector('.btn-profile-delete')?.addEventListener('click', (e) => {
+        if (!confirm(`Clear generated profile views for ${cname || cid}?`)) return;
+        runProfile('Clearing character profile', e.currentTarget, () =>
+          fetchJson(withPid('/api/prepro/character/profile') + q, { method: 'DELETE' })
+        );
+      });
+    }
+
     function renderCast() {
       if (!VOICE_CONFIG && projectId()) ensureVoiceConfig().then(() => { if (STEP === 'cast') renderCast(); });
       else if (!STOCK_VOICES && !stockVoicesLoading && VOICE_CONFIG && VOICE_CONFIG.elevenlabs_available && !VOICE_CONFIG.offline) {
@@ -1960,6 +2086,7 @@
               </div>
               <div class="cast-results">${resultGrid}</div>
             </div>
+            ${profileBoxHtml(c)}
             ${voiceBoxHtml(c)}
           </div>`;
       }).join('');
@@ -2027,6 +2154,7 @@
       document.querySelectorAll('#step-cast .card').forEach((card) => {
         const cid = card.dataset.cid;
         const cname = card.dataset.cname || '';
+        bindProfileBox(card, cid, cname);
         bindVoiceBox(card, cid, cname);
         card.querySelector('.btn-del-char')?.addEventListener('click', async () => {
           if (!confirm(`Remove ${cname || cid} from cast? Likeness files stay on disk; their voice clone and samples are deleted.`)) return;
@@ -2036,7 +2164,10 @@
               withPid('/api/prepro/character') + `&character_id=${encodeURIComponent(cid)}`,
               { method: 'DELETE' }
             );
-            DATA.characters = out.characters || [];
+            DATA.characters = out.characters;
+            DATA.wardrobe = out.wardrobe;
+            DATA.sequences = out.sequences;
+            DATA.shots = out.shots;
             if (castSearchOpenId === cid) castSearchOpenId = '';
             delete castSearchByChar[cid];
             setStatus(`Removed ${cname || cid}`);
@@ -2549,7 +2680,7 @@
           const character = chars.find((c) => c.id === cid) || { id: cid, name: cid };
           const assignment = (seq.wardrobe_assignments || {})[cid] || {};
           const selectedItem = itemById[assignment.wardrobe_id];
-          const portrait = (character.likeness_urls || [])[0] || '';
+          const portrait = character.tryon_portrait_url;
           const options = items.map((item) => `<option value="${esc(item.id)}" ${item.id === assignment.wardrobe_id ? 'selected' : ''}>${esc(item.name || item.id)}</option>`).join('');
           return `
             <div class="wardrobe-character" data-cid="${esc(cid)}">
@@ -2607,7 +2738,7 @@
           try {
             const existingItem = (DATA.wardrobe?.items || []).find((item) => item.id === wid);
             const out = await postJson(withPid('/api/prepro/wardrobe/item/generate'), { wardrobe_id: wid, provider: DATA.selected_image_model || 'openai', force: !!existingItem?.image_path });
-            DATA.wardrobe = out.wardrobe || DATA.wardrobe; wardrobeAudit = out.audit || wardrobeAudit; assetBust = Date.now();
+            DATA.wardrobe = out.wardrobe || DATA.wardrobe; DATA.sequences = out.sequences || DATA.sequences; wardrobeAudit = out.audit || wardrobeAudit; assetBust = Date.now();
             wardrobeEvent(`Selected costume image ready · ${wid}`);
             setStatus('Wardrobe image ready');
           } catch (err) {
@@ -2621,7 +2752,7 @@
           try {
             const res = await fetch(withPid('/api/prepro/wardrobe/item/upload') + `&wardrobe_id=${encodeURIComponent(wid)}`, { method: 'POST', body: form });
             const out = await res.json(); if (!res.ok) throw new Error(out.detail || 'Upload failed');
-            DATA.wardrobe = out.wardrobe || DATA.wardrobe; assetBust = Date.now(); renderWardrobe();
+            DATA.wardrobe = out.wardrobe || DATA.wardrobe; DATA.sequences = out.sequences || DATA.sequences; assetBust = Date.now(); renderWardrobe();
           } catch (err) { setStatus(String(err.message || err)); }
         });
       });
@@ -2671,7 +2802,7 @@
       ).join('');
       document.getElementById('step-generate').innerHTML = `
         <h2>Generate</h2>
-        <p class="lead">Select one scene and generate its missing stills in beat order. <strong>Auto</strong> uses OpenAI first (supports cast likeness and wardrobe references); if OpenAI is not configured or out of credits, it falls back to Grok (xAI), then free Pollinations (no key needed, text-only).</p>
+        <p class="lead">Select one scene and generate its missing stills in beat order. <strong>Auto</strong> uses OpenAI first, then Gemini (both support cast likeness and wardrobe references); if neither is configured or available, it falls back to Grok (xAI), then free Pollinations (no key needed, text-only).</p>
         <div class="generation-live" aria-label="Generation call budget">
           <div class="generation-live-head"><span>Model-call budget per beat</span><span>${normalCalls.min}–${normalCalls.max} normally</span></div>
           <p class="lead">One image call and one visual-verification call, plus one semantic-planning call when no cached plan exists. A targeted repair adds one image-edit call and one more verification: up to <strong>${maximumCalls.min}–${maximumCalls.max} model calls</strong>. Failed provider fallbacks are additional calls and appear in the cost audit.</p>
@@ -2702,6 +2833,7 @@
         <details class="advanced">
           <summary>Advanced</summary>
           <div class="field">
+            <label><input type="checkbox" id="genAnchorsFirst"> Generate anchors first</label>
             <label>Image provider</label>
             <select id="genProvider">
               ${(DATA.image_models || []).map((m) => {

@@ -35,8 +35,8 @@ def crop_above_band(image: bytes) -> bytes:
 
     img = Image.open(io.BytesIO(image)).convert("RGB")
     w, h = img.size
-    keep_h = int(h * (1 - band_fraction()))
-    keep_w = min(w, int(keep_h * w / h))
+    keep_h = max(1, int(h * (1 - band_fraction())))
+    keep_w = max(1, min(w, int(keep_h * w / h)))
     left = (w - keep_w) // 2
     out = img.crop((left, 0, left + keep_w, keep_h)).resize((w, h), Image.LANCZOS)
     buf = io.BytesIO()
@@ -121,7 +121,7 @@ def make_clean_plate(project_id: str, shot_id: str, still: Path) -> tuple[Path, 
             edited = _edit_with_openai(raw)
             check = _check_with_openai(edited)
             meta["check"] = check
-            if check.get("text_present") is False and check.get("faces_intact", True) is not False:
+            if check.get("text_present") is False and check.get("faces_intact") is True:
                 data, meta["method"] = edited, "masked_edit"
             else:
                 meta["edit_rejected"] = "text remained or faces changed"

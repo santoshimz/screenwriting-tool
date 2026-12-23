@@ -265,6 +265,48 @@ class MotionEstimateTests(MotionProjectCase):
 
 
 class MotionJobTests(MotionProjectCase):
+    def test_concurrent_requests_reserve_only_one_job(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(6)
+
+        def submit(_):
+            start.wait(timeout=5)
+            try:
+                return motion_jobs.create_job(PID, ["beat_001"])
+            except RuntimeError as exc:
+                self.assertIn("already running", str(exc))
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(submit, range(6)))
+        self.assertEqual(sum(job is not None for job in results), 1)
+        self.assertEqual(len(motion_jobs.list_jobs(PID)), 1)
+
+    def test_malformed_environment_budget_does_not_enable_spending(self) -> None:
+        with patch.dict(os.environ, {"PREPRO_MOTION_MAX_USD_PER_RUN": "invalid"}):
+            self.assertEqual(motion_jobs.env_max_usd(), 0.0)
+
+    def test_invalid_estimates_stop_before_render(self) -> None:
+        for cost in (RuntimeError("unavailable"), -1.0, float("nan"), float("inf")):
+            with self.subTest(cost=cost), patch.object(motion_pipeline, "estimate") as estimate, \
+                    patch.object(motion_pipeline, "render_beat") as render:
+                job = motion_jobs.create_job(PID, ["beat_001"], max_usd=1.0)
+                if isinstance(cost, Exception):
+                    estimate.side_effect = cost
+                else:
+                    estimate.return_value = {"totals": {"estimated_usd": cost}}
+                out = motion_jobs.run_job(PID, job["job_id"])
+                self.assertEqual(out["status"], "budget_stopped")
+                render.assert_not_called()
+
+    def test_invalid_caps_are_rejected_before_enqueue(self) -> None:
+        for cap in (-1.0, float("nan"), float("inf")):
+            with self.subTest(cap=cap), self.assertRaises(ValueError):
+                motion_jobs.create_job(PID, ["beat_001"], max_usd=cap)
+
+
     def test_budget_stops_before_overspending(self) -> None:
         job = motion_jobs.create_job(PID, ["beat_001", "beat_002"], max_usd=1.0, estimate_usd=2.0)
         with patch.object(motion_pipeline, "estimate", lambda _p, _b: {"totals": {"estimated_usd": 5.0}}), \

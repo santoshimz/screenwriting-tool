@@ -278,7 +278,12 @@ class BestAvailableCollectionTests(unittest.TestCase):
         outside = Path(self.temporary.name) / "outside-recommendation.json"
         outside.write_bytes(path.read_bytes())
         path.unlink()
-        path.symlink_to(outside)
+        try:
+            path.symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
         broken = path.parent / "beat_003.recommendation.json"
         broken.write_text("{broken JSON")
         self.assertEqual(self.collection.next(1)[0]["preliminary_recommendations"], [])

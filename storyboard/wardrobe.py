@@ -5,10 +5,11 @@ import hashlib
 import json
 import os
 import re
+from uuid import uuid4
 from typing import Any
 
 from storyboard.cost_audit import AuditPersistenceError, record_call
-from storyboard.generation_policy import utc_now
+from storyboard.generation_policy import atomic_bytes, utc_now
 from storyboard.offline_mode import offline_mode
 
 SCHEMA_VERSION = "screenplay-wardrobe-v1"
@@ -25,9 +26,20 @@ def _item_id(description: str, accessories: str = "", owner: str = "") -> str:
     return "wardrobe_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:14]
 
 
-def _tryon_key(character_id: str, wardrobe_id: str, layer: str = "") -> str:
+def _tryon_key(character_id: str, wardrobe_id: str, layer: str = "", *, wardrobe: dict | None = None) -> str:
     raw = f"{character_id}|{wardrobe_id}|{_clean(layer).lower()}"
+    # Keep old filenames recoverable until one of the source images changes.
+    revisions = (wardrobe or {}).get("tryon_revisions") or {}
+    for source in (f"character:{character_id}", f"item:{wardrobe_id}"):
+        if source in revisions:
+            raw += f"|{source}:{revisions[source]}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _clear_tryon(assignment: dict[str, Any]) -> None:
+    assignment.pop("tryon_path", None)
+    assignment.pop("tryon_error", None)
+    assignment["tryon_status"] = "pending"
 
 
 def empty_wardrobe() -> dict[str, Any]:
@@ -114,6 +126,8 @@ def ensure_wardrobe_catalog(bundle: dict[str, Any]) -> dict[str, Any]:
                 items.append(item)
                 by_id[wid] = item
             assignment = dict(assignments.get(cid) or {})
+            if assignment.get("wardrobe_id") and assignment["wardrobe_id"] != wid:
+                _clear_tryon(assignment)
             assignment.update(
                 {
                     "wardrobe_id": wid,
@@ -124,7 +138,7 @@ def ensure_wardrobe_catalog(bundle: dict[str, Any]) -> dict[str, Any]:
             if legacy_plate and len(seq.get("character_ids") or []) == 1 and not had_assignment:
                 assignment.setdefault("tryon_path", legacy_plate)
                 assignment.setdefault("tryon_status", "ready")
-                key = _tryon_key(cid, wid, assignment.get("layer_variation") or "")
+                key = _tryon_key(cid, wid, assignment.get("layer_variation") or "", wardrobe=wardrobe)
                 if not any(str(row.get("key")) == key for row in tryons):
                     tryons.append(
                         {
@@ -221,9 +235,11 @@ def reconcile_generated_assets(project_id: str, bundle: dict[str, Any]) -> dict[
             assignment = dict(value or {})
             current = by_id.get(str(assignment.get("wardrobe_id") or ""))
             manual = manual_by_description.get(normalize((current or {}).get("garment_description")))
+            collapsed = False
             if current and manual and current.get("source") not in {"manual", "upload"}:
                 assignment["wardrobe_id"] = manual["id"]
-            key = _tryon_key(cid, str(assignment.get("wardrobe_id") or ""), assignment.get("layer_variation") or "")
+                collapsed = True
+            key = _tryon_key(cid, str(assignment.get("wardrobe_id") or ""), assignment.get("layer_variation") or "", wardrobe=wardrobe)
             rel = f"wardrobe/tryons/{key}.png"
             if (root / rel).is_file():
                 assignment.update({"tryon_path": rel, "tryon_status": "ready"})
@@ -241,6 +257,8 @@ def reconcile_generated_assets(project_id: str, bundle: dict[str, Any]) -> dict[
                         }
                     )
                     tryon_keys.add(key)
+            elif collapsed:
+                _clear_tryon(assignment)
             assignments[cid] = assignment
         seq["wardrobe_assignments"] = assignments
 
@@ -480,6 +498,8 @@ def _apply_llm_assignments(bundle: dict[str, Any], rows: list[dict[str, Any]]) -
             by_id[wid] = item
         assignments = dict(seq.get("wardrobe_assignments") or {})
         current = dict(assignments.get(cid) or {})
+        if current.get("wardrobe_id") != wid:
+            _clear_tryon(current)
         current.update({"wardrobe_id": wid, "continuity_group_id": group_id})
         assignments[cid] = current
         seq["wardrobe_assignments"] = assignments
@@ -517,7 +537,7 @@ def assign_item(bundle: dict[str, Any], sequence_id: str, character_id: str, war
     cached = next(
         (
             row for row in (wardrobe.get("tryons") or [])
-            if row.get("key") == _tryon_key(character_id, wardrobe_id, layer) and row.get("status") == "ready"
+            if row.get("key") == _tryon_key(character_id, wardrobe_id, layer, wardrobe=wardrobe) and row.get("status") == "ready"
         ),
         None,
     )
@@ -542,21 +562,30 @@ def assign_item(bundle: dict[str, Any], sequence_id: str, character_id: str, war
 
 
 def invalidate_tryons_for_item(bundle: dict[str, Any], wardrobe_id: str) -> dict[str, Any]:
+    return _invalidate_tryons(bundle, "item", wardrobe_id)
+
+
+def invalidate_tryons_for_character(bundle: dict[str, Any], character_id: str) -> dict[str, Any]:
+    return _invalidate_tryons(bundle, "character", character_id)
+
+
+def _invalidate_tryons(bundle: dict[str, Any], source: str, source_id: str) -> dict[str, Any]:
     out = dict(bundle)
     wardrobe = dict(out.get("wardrobe") or empty_wardrobe())
-    wardrobe["tryons"] = [
-        row for row in (wardrobe.get("tryons") or []) if row.get("wardrobe_id") != wardrobe_id
-    ]
-    sequences = list((out.get("sequences") or {}).get("sequences") or [])
+    revisions = dict(wardrobe.get("tryon_revisions") or {})
+    revisions[f"{source}:{source_id}"] = uuid4().hex
+    wardrobe["tryon_revisions"] = revisions
+    field = "character_id" if source == "character" else "wardrobe_id"
+    wardrobe["tryons"] = [row for row in wardrobe.get("tryons", []) if row.get(field) != source_id]
+    sequences = [dict(seq) for seq in (out.get("sequences") or {}).get("sequences") or []]
     for seq in sequences:
         assignments = dict(seq.get("wardrobe_assignments") or {})
-        for cid, value in list(assignments.items()):
+        for cid, value in assignments.items():
             assignment = dict(value or {})
-            if assignment.get("wardrobe_id") != wardrobe_id:
-                continue
-            assignment.pop("tryon_path", None)
-            assignment["tryon_status"] = "pending"
-            assignments[cid] = assignment
+            target = cid if source == "character" else assignment.get("wardrobe_id")
+            if target == source_id:
+                _clear_tryon(assignment)
+                assignments[cid] = assignment
         seq["wardrobe_assignments"] = assignments
     out["wardrobe"] = wardrobe
     out["sequences"] = {"sequences": sequences}
@@ -583,19 +612,33 @@ def generate_item_image(project_id: str, bundle: dict[str, Any], wardrobe_id: st
     )
     if item.get("accessories"):
         prompt += ". Accessories arranged beside the clothing: " + _clean(item.get("accessories"))
+    preferred_provider = (
+        provider
+        or (bundle.get("aesthetic") or {}).get("selected_image_model")
+        or os.environ.get("PREPRO_DEFAULT_IMAGE_PROVIDER", "auto")
+    )
     raw, used, errors = generate_with_fallback(
-        prompt, preferred=provider or "openai", project_id=project_id,
+        prompt, preferred=preferred_provider, project_id=project_id,
         shot_id=f"wardrobe-item-{wardrobe_id}", allow_cursor=False,
     )
     rel = f"wardrobe/items/{wardrobe_id}.png"
     path = assets_dir(project_id) / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
+    atomic_bytes(path, raw)
     item.update({"image_path": rel, "image_status": "ready", "image_provider": used, "image_generated_at": utc_now()})
     out["wardrobe"]["items"] = items
-    if force:
-        out = invalidate_tryons_for_item(out, wardrobe_id)
+    out = invalidate_tryons_for_item(out, wardrobe_id)
     return out, {"status": "ready", "wardrobe_id": wardrobe_id, "path": rel, "provider": used, "fallback_errors": errors, "prompt": prompt}
+
+
+def tryon_portrait(project_id: str, character: dict[str, Any]) -> str | None:
+    """Use the same active identity for the fitting preview and provider input."""
+    from storyboard.character_profiles import approved_profile_primary_path
+    from storyboard.prepro_store import assets_dir
+
+    root = assets_dir(project_id)
+    return approved_profile_primary_path(project_id, character) or next(
+        (path for path in character.get("likeness_paths") or [] if (root / path).is_file()), None
+    )
 
 
 def generate_tryon_image(project_id: str, bundle: dict[str, Any], sequence_id: str, character_id: str, provider: str | None = None, force: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -613,16 +656,16 @@ def generate_tryon_image(project_id: str, bundle: dict[str, Any], sequence_id: s
     char = next((row for row in ((out.get("bible") or {}).get("characters") or []) if row.get("id") == character_id), None)
     if not item or not char:
         raise KeyError("Wardrobe assignment or character not found")
-    key = _tryon_key(character_id, wid, assignment.get("layer_variation") or "")
     wardrobe = dict(out.get("wardrobe") or empty_wardrobe())
-    cached = next((row for row in (wardrobe.get("tryons") or []) if row.get("key") == key and row.get("status") == "ready"), None)
-    if cached and not force and (assets_dir(project_id) / str(cached.get("path"))).is_file():
-        return assign_item(out, sequence_id, character_id, wid, assignment.get("layer_variation") or ""), {"status": "cached", **cached}
-    likeness = next((p for p in (char.get("likeness_paths") or []) if (assets_dir(project_id) / str(p)).is_file()), None)
+    key = _tryon_key(character_id, wid, assignment.get("layer_variation") or "", wardrobe=wardrobe)
+    likeness = tryon_portrait(project_id, char)
     if not likeness:
-        raise ValueError(f"Add a likeness image for {char.get('name') or character_id} before virtual try-on.")
+        raise ValueError(f"Add a likeness image or approved profile for {char.get('name') or character_id} before virtual try-on.")
     if not item.get("image_path") or not (assets_dir(project_id) / str(item["image_path"])).is_file():
         raise ValueError("Generate or upload the selected wardrobe item image before virtual try-on.")
+    cached = next((row for row in (wardrobe.get("tryons") or []) if row.get("key") == key and row.get("status") == "ready"), None)
+    if cached and not force and (assets_dir(project_id) / str(cached.get("path"))).is_file():
+        return assign_item(out, sequence_id, character_id, wid, assignment.get("layer_variation") or ""), {**cached, "status": "cached"}
     refs = [(assets_dir(project_id) / str(likeness)).read_bytes()]
     refs.append((assets_dir(project_id) / str(item["image_path"])).read_bytes())
     prompt = (
@@ -636,14 +679,18 @@ def generate_tryon_image(project_id: str, bundle: dict[str, Any], sequence_id: s
         "plain light gray seamless background, even fitting-room light, realistic anatomy, no text, no logo, no collage. "
         "Exact wardrobe: " + _costume_text(item, assignment.get("layer_variation") or "")
     )
+    preferred_provider = (
+        provider
+        or (bundle.get("aesthetic") or {}).get("selected_image_model")
+        or os.environ.get("PREPRO_DEFAULT_IMAGE_PROVIDER", "auto")
+    )
     raw, used, errors = generate_with_fallback(
-        prompt, refs, preferred=provider or "openai", project_id=project_id,
-        shot_id=f"wardrobe-tryon-{key}", allow_cursor=False,
+        prompt, refs, preferred=preferred_provider, project_id=project_id,
+        shot_id=f"wardrobe-tryon-{key}", allow_cursor=False, require_references=True,
     )
     rel = f"wardrobe/tryons/{key}.png"
     path = assets_dir(project_id) / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
+    atomic_bytes(path, raw)
     row = {
         "key": key, "character_id": character_id, "wardrobe_id": wid,
         "layer_variation": assignment.get("layer_variation") or "", "path": rel,
@@ -659,6 +706,7 @@ def generate_tryon_image(project_id: str, bundle: dict[str, Any], sequence_id: s
         if current.get("wardrobe_id") != wid or _clean(current.get("layer_variation")) != _clean(assignment.get("layer_variation")):
             continue
         assignments = dict(scene.get("wardrobe_assignments") or {})
+        current.pop("tryon_error", None)
         current.update({"tryon_path": rel, "tryon_status": "ready"})
         assignments[character_id] = current
         scene["wardrobe_assignments"] = assignments

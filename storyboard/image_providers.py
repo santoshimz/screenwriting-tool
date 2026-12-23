@@ -8,6 +8,13 @@ from typing import Any
 
 from storyboard.cost_audit import AuditPersistenceError, record_call
 from storyboard.generation_policy import provider_request, sha256_bytes, verifier_request
+from storyboard.http_client import HttpError, request_json
+from storyboard.llm_client import (
+    DEFAULT_GEMINI_API_BASE,
+    build_chat_client,
+    gemini_api_key,
+    is_schema_bad_request,
+)
 from storyboard.offline_mode import offline_mode
 
 try:
@@ -136,14 +143,14 @@ def load_generation_reference_records(
     loaded: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    def add(rel_or_path: str, role: str) -> None:
+    def add(rel_or_path: str, role: str, kind: str = "other") -> None:
         if len(loaded) >= max_refs:
             return
         rel = str(rel_or_path or "").replace("\\", "/").lstrip("/")
         if not rel or ".." in rel.split("/"):
             return
         path = (root / rel).resolve()
-        if not str(path).startswith(str(root)) or not path.is_file():
+        if not path.is_relative_to(root) or not path.is_file():
             return
         key = str(path)
         if key in seen:
@@ -156,8 +163,9 @@ def load_generation_reference_records(
             {
                 "bytes": raw,
                 "role": role,
+                "kind": kind,
                 "path": str(path),
-                "relative_path": str(path.relative_to(root)),
+                "relative_path": path.relative_to(root).as_posix(),
                 "sha256": sha256_bytes(raw),
                 "size_bytes": len(raw),
                 "order": len(loaded) + 1,
@@ -198,6 +206,8 @@ def load_generation_reference_records(
         ),
     }
 
+    from storyboard.character_profiles import has_approved_profile, select_character_profile_view
+
     chars = {
         c.get("id"): c
         for c in ((bundle.get("bible") or {}).get("characters") or [])
@@ -205,66 +215,135 @@ def load_generation_reference_records(
     unmapped_active_ids = {
         cid
         for cid in active_character_ids
-        if cid in chars and not list((chars.get(cid) or {}).get("likeness_paths") or [])
+        if cid in chars
+        and not list((chars.get(cid) or {}).get("likeness_paths") or [])
+        and not has_approved_profile(project_id, chars.get(cid) or {})
     }
 
     # Reserve one identity slot for each actually visible mapped character.  The
     # imported manifest may contain the entire scene cast, so use discourse-aware
     # active-cast resolution rather than blindly attaching every scene character.
     max_likeness = int(os.environ.get("PREPRO_MAX_LIKENESS_REFS_PER_CHAR", "1"))
-    identity_candidates: list[tuple[str, dict[str, Any], list[str]]] = []
+    limit_per_char = max(1, max_likeness)
+    identity_candidates: list[tuple[str, dict[str, Any], list[tuple[str, str]]]] = []
     grooming_candidates: list[tuple[str, dict[str, Any], list[str]]] = []
     for cid in active_character_ids:
         character = chars.get(cid) or {}
         paths = list(character.get("likeness_paths") or [])
-        if not paths:
+        selected_profile = select_character_profile_view(
+            project_id, character, shot, semantic_plan=semantic_plan
+        )
+        chosen: list[tuple[str, str]] = []
+        if selected_profile is not None:
+            profile_rel, view_name = selected_profile
+            chosen.append((profile_rel, f"profile:{view_name}"))
+        for raw_rel in paths:
+            chosen.append((raw_rel, "likeness"))
+        if not chosen:
             continue
-        identity_candidates.append((cid, character, paths[: max(1, max_likeness)]))
+        identity_candidates.append((cid, character, chosen))
         grooming_paths = list(character.get("grooming_calibration_paths") or [])
         if grooming_paths:
             grooming_candidates.append((cid, character, grooming_paths[:1]))
+
+    # Reserve slots for the preceding beat anchor and authoritative identities
+    # BEFORE adding virtual try-on plates so try-ons never starve face portraits.
+    anchor_reserved = int(
+        current_index > 0
+        and shots[current_index - 1].get("sequence_id") == shot.get("sequence_id")
+        and bool(continuity_still(root, bundle, str(shots[current_index - 1].get("id") or "")))
+    )
+    identity_slots = min(
+        sum(min(limit_per_char, len(paths)) for _, _, paths in identity_candidates),
+        max(0, max_refs - anchor_reserved),
+    )
+
+    # The sequence's location master plate is the binding set/axis authority.  Pin one
+    # slot for it after identities (never starving mapped face portraits) but before
+    # try-ons and any shots[i-1] continuity chaining.
+    from storyboard.scene_continuity import build_scene_continuity_ledger, get_sequence_master_plate
+
+    master_rel = str(
+        get_sequence_master_plate(bundle, str(shot.get("sequence_id") or "")) or ""
+    ).strip()
+    master_valid = False
+    if master_rel and master_rel != f"shots/{current_sid}/pending.png":
+        _clean_rel = master_rel.replace("\\", "/").lstrip("/")
+        if _clean_rel and ".." not in _clean_rel.split("/"):
+            _master_path = (root / _clean_rel).resolve()
+            master_valid = _master_path.is_relative_to(root) and _master_path.is_file()
+    master_reserved = int(master_valid and max_refs - anchor_reserved - identity_slots >= 1)
+
+    # Order active characters so the scripted speaker (if any) keeps its try-on
+    # plate first when slots are tight in multi-character scenes.
+    speaker_name = " ".join(str(shot.get("speaker") or "").upper().split())
+    speaker_cids = [
+        cid
+        for cid in active_character_ids
+        if speaker_name
+        and (
+            " ".join(str((chars.get(cid) or {}).get("name") or "").upper().split()) == speaker_name
+            or any(
+                " ".join(str(alias or "").upper().split()) == speaker_name
+                for alias in ((chars.get(cid) or {}).get("aliases") or [])
+            )
+        )
+    ]
+    tryon_order = [*speaker_cids, *[cid for cid in active_character_ids if cid not in speaker_cids]]
+
     # Per-character virtual try-ons are authoritative wardrobe plates and are
-    # loaded before general continuity frames. They are scoped to visible cast.
+    # loaded before general continuity frames. They are scoped to visible cast,
+    # capped by the budget left after reserving identity slots and anchor.
     plate_map = dict(current_seq.get("wardrobe_plate_paths_by_character") or {})
-    for cid in active_character_ids:
+    tryon_budget = max(0, max_refs - anchor_reserved - identity_slots - master_reserved)
+    tryon_added = 0
+    for cid in tryon_order:
+        if tryon_added >= tryon_budget:
+            break
         rel = str(plate_map.get(cid) or "").strip()
         if not rel or rel == f"shots/{current_sid}/pending.png":
             continue
         character = chars.get(cid) or {}
+        before = len(loaded)
         add(
             rel,
             f"authoritative virtual try-on wardrobe plate for {character.get('name') or cid}: "
             "match exact garments, accessories, colors, materials, and fit; use the separate "
             "likeness reference for face identity; ignore pose and expression",
+            kind="wardrobe",
         )
+        if len(loaded) > before:
+            tryon_added += 1
 
     # Explicit legacy plates remain binding for backward compatibility. Unlike the earlier Cursor rule,
     # day-arc shots may also use accepted storyboard stills: this is how the live
     # Codex agent preserves exact geography, wardrobe, and performance momentum.
     plate_rel = (current_seq.get("wardrobe_plate_path") or "").strip()
     if plate_rel and plate_rel != f"shots/{current_sid}/pending.png" and not plate_map:
-        add(
-            plate_rel,
-            "authoritative wardrobe plate: match exact garments/accessories/colors; "
-            "ignore facial expression and pose; text wardrobe lock wins on conflict",
-        )
-    blocking_rel = (current_seq.get("blocking_plate_path") or "").strip()
-    if blocking_rel and blocking_rel != f"shots/{current_sid}/pending.png":
-        add(
-            blocking_rel,
-            "authoritative geography/blocking plate: match left-right laterality, "
-            "approach direction, set layout, and screen direction; ignore expression",
-        )
+        if len(loaded) < max_refs - anchor_reserved - identity_slots - master_reserved:
+            add(
+                plate_rel,
+                "authoritative wardrobe plate: match exact garments/accessories/colors; "
+                "ignore facial expression and pose; text wardrobe lock wins on conflict",
+                kind="wardrobe",
+            )
+    blocking_rel = master_rel if master_valid else ""
+    if blocking_rel:
+        if len(loaded) < max_refs - anchor_reserved - identity_slots:
+            axis = str(current_seq.get("camera_axis") or "").strip()
+            axis_text = f" (camera axis: {axis})" if axis else ""
+            add(
+                blocking_rel,
+                "binding location master plate / authoritative geography-blocking plate"
+                f"{axis_text}: match left-right laterality, approach direction, set layout, "
+                "fixed furniture, background cast placement, and screen direction; "
+                "ignore expression",
+                kind="blocking",
+            )
 
-    # The preceding beat's still keeps its slot even when more faces are in frame than fit.
-    anchor_reserved = int(
-        current_index > 0
-        and shots[current_index - 1].get("sequence_id") == shot.get("sequence_id")
-        and bool(continuity_still(root, bundle, str(shots[current_index - 1].get("id") or "")))
-    )
     available_authority_slots = max(0, max_refs - len(loaded) - anchor_reserved)
     identity_slots = min(
-        sum(len(paths) for _, _, paths in identity_candidates),
+        sum(min(limit_per_char, len(paths)) for _, _, paths in identity_candidates),
         available_authority_slots,
     )
     grooming_slots = min(
@@ -316,6 +395,7 @@ def load_generation_reference_records(
                 "do not copy expression, pose, gaze, lighting, or backdrop; for every character "
                 "with a mapped likeness this frame remains continuity-only and never becomes "
                 "face or grooming authority",
+                kind="continuity",
             )
             if len(loaded) > before:
                 continuity_used += 1
@@ -335,7 +415,7 @@ def load_generation_reference_records(
                 else "immediately preceding beat"
             )
             before = len(loaded)
-            add(still[0], f"{trust_label[still[1]]} (continuity anchor) {why}")
+            add(still[0], f"{trust_label[still[1]]} (continuity anchor) {why}", kind="continuity")
             if len(loaded) > before:
                 continuity_used += 1
             selected_by_planner.add(previous_id)
@@ -357,10 +437,51 @@ def load_generation_reference_records(
                 continue
             purpose = str(selection.get("purpose") or "LLM-selected continuity evidence").strip()
             before = len(loaded)
-            add(still[0], f"{trust_label[still[1]]} selected by semantic planner: {purpose}")
+            add(still[0], f"{trust_label[still[1]]} selected by semantic planner: {purpose}", kind="continuity")
             if len(loaded) > before:
                 continuity_used += 1
             selected_by_planner.add(sid)
+
+        # Recurring silent background entities (e.g. "waiter", "man in a blue shirt")
+        # keep their established look: attach the first accepted still where each
+        # currently-present silent entity first appeared.
+        silent_anchors: dict[str, list[str]] = {}
+        try:
+            ledger = build_scene_continuity_ledger(bundle, str(shot.get("sequence_id") or ""))
+        except Exception:
+            ledger = {}
+        beat_row = (ledger.get("beats") or {}).get(current_sid) or {}
+        present_labels = set(beat_row.get("present_silent_entities") or [])
+        seq_ids_before = [
+            str(row.get("id") or "")
+            for row in shots[:current_index]
+            if row.get("sequence_id") == shot.get("sequence_id")
+        ]
+        for entity in ledger.get("silent_entities") or []:
+            label = str(entity.get("label") or "")
+            first_sid = str(entity.get("first_shot_id") or "")
+            if label not in present_labels or not first_sid or first_sid == current_sid:
+                continue
+            if first_sid not in seq_ids_before:
+                continue
+            first_still = continuity_still(root, bundle, first_sid)
+            if not first_still:
+                continue
+            silent_anchors.setdefault(first_still[0], []).append(label)
+        for rel, labels in silent_anchors.items():
+            if continuity_used >= continuity_budget:
+                break
+            before = len(loaded)
+            add(
+                rel,
+                "binding silent recurring-entity first-appearance anchor for "
+                f"{', '.join(labels)}: keep the same background person's face-free silhouette, "
+                "wardrobe colors, age, and seating position as first established; "
+                "continuity-only, never face or grooming authority for any named principal",
+                kind="continuity",
+            )
+            if len(loaded) > before:
+                continuity_used += 1
 
         scored: list[tuple[int, int, str, str]] = []
         active_set = set(active_character_ids)
@@ -391,33 +512,53 @@ def load_generation_reference_records(
             scored.append((score, index, still[0], f"{trust_label[still[1]]}: {', '.join(reasons)}"))
         remaining = max(0, continuity_budget - continuity_used)
         for _, _, rel, role in sorted(scored, reverse=True)[:remaining]:
-            add(rel, role)
+            add(rel, role, kind="continuity")
 
     # Pitch-deck references follow continuity frames, matching the observed live
     # production briefs.  Their role is face identity only.
     identities_added = 0
-    for cid, character, paths in identity_candidates:
-        actor = (
-            character.get("likeness_actor")
-            or character.get("actor_name")
-            or character.get("name")
-            or cid
-        )
-        for rel in paths:
+    # Consume at most one usable angle per actor each round. Missing and
+    # duplicate files do not count against an actor's allocation.
+    remaining = [(cid, character, iter(entries)) for cid, character, entries in identity_candidates]
+    for _ in range(min(limit_per_char, identity_slots)):
+        for cid, character, entries in remaining:
             if identities_added >= identity_slots:
                 break
-            add(
-                rel,
-                f"authoritative exact face identity for {character.get('name') or cid} "
-                f"(likeness of {actor}); this is the sole facial authority when present; "
-                "match bone structure, age, and skin identity, apply the current text grooming lock, "
-                "or, when no explicit current grooming lock exists, preserve this canonical "
-                "reference's scalp and facial hair without inventing or removing either; "
-                "and never inherit generated face or hair drift from continuity frames — "
-                "do NOT copy smile, expression, gaze, head tilt, pose, jewelry, or wardrobe; "
-                "beat expression comes from EXPRESSION LOCK / action-dialogue only",
+            actor = (
+                character.get("likeness_actor")
+                or character.get("actor_name")
+                or character.get("name")
+                or cid
             )
-            identities_added += 1
+            for rel, source_kind in entries:
+                if source_kind.startswith("profile:"):
+                    view_name = source_kind.split(":", 1)[1]
+                    role_prefix = (
+                        f"authoritative exact face identity for {character.get('name') or cid} "
+                        f"(approved neutral {view_name} character profile, likeness of {actor})"
+                    )
+                else:
+                    role_prefix = (
+                        f"authoritative exact face identity for {character.get('name') or cid} "
+                        f"(likeness of {actor})"
+                    )
+                before = len(loaded)
+                add(
+                    rel,
+                    f"{role_prefix}; this is the sole facial authority when present; "
+                    "match bone structure, age, and skin identity, apply the current text grooming lock, "
+                    "or, when no explicit current grooming lock exists, preserve this canonical "
+                    "reference's scalp and facial hair without inventing or removing either; "
+                    "and never inherit generated face or hair drift from continuity frames — "
+                    "do NOT copy smile, expression, gaze, head tilt, pose, jewelry, or wardrobe; "
+                    "beat expression comes from EXPRESSION LOCK / action-dialogue only",
+                    kind="identity",
+                )
+                if len(loaded) > before:
+                    loaded[-1]["character_id"] = cid
+                    identities_added += 1
+                    break
+
 
     # A validated calibration can translate an authoritative likeness into a
     # different grooming state, but it never becomes a second identity source.
@@ -435,6 +576,7 @@ def load_generation_reference_records(
                 "sole facial authority; never copy underlying face geometry, expression, pose, "
                 "wardrobe, lighting, or backdrop; this calibration does not lower identity or "
                 "grooming acceptance thresholds",
+                kind="grooming",
             )
             grooming_added += 1
 
@@ -446,7 +588,7 @@ def load_generation_reference_records(
     ) or bool(aesthetic.get("look_refs_as_images"))
     if as_images:
         for rel in aesthetic.get("look_ref_paths") or []:
-            add(rel, "movie/look aesthetic reference only (not a frame copy)")
+            add(rel, "movie/look aesthetic reference only (not a frame copy)", kind="look")
 
     locations = {
         loc.get("id"): loc
@@ -454,7 +596,7 @@ def load_generation_reference_records(
     }
     location = locations.get(shot.get("location_id")) or {}
     for rel in location.get("refs") or []:
-        add(rel, f"location/world reference: {location.get('canonical_name') or 'location'}")
+        add(rel, f"location/world reference: {location.get('canonical_name') or 'location'}", kind="location")
     return loaded
 
 
@@ -600,7 +742,7 @@ class OpenAIProvider(ImageProvider):
                     stream.name = f"reference_{index + 1}.png"
                     uploads.append(stream)
                 edit_kwargs = {**kwargs, "image": uploads}
-                if model.startswith("gpt-image-2.5"):
+                if model.startswith("gpt-image") and "input_fidelity" in request:
                     edit_kwargs["input_fidelity"] = request["input_fidelity"]
                 result = client.images.edit(**edit_kwargs)
             else:
@@ -659,12 +801,103 @@ class OpenAIProvider(ImageProvider):
                 upload.close()
 
 
+GEMINI_BLOCK_FINISH_REASONS = frozenset(
+    {
+        "SAFETY",
+        "IMAGE_SAFETY",
+        "PROHIBITED_CONTENT",
+        "IMAGE_PROHIBITED_CONTENT",
+        "SPII",
+        "BLOCKLIST",
+        "RECITATION",
+        "IMAGE_RECITATION",
+    }
+)
+
+
+def _gemini_usage_dict(raw_usage: Any) -> dict[str, Any]:
+    """Normalize Gemini usageMetadata into cost_audit token keys."""
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return {}
+    prompt_tokens = int(raw_usage.get("promptTokenCount") or 0)
+    output_tokens = int(raw_usage.get("candidatesTokenCount") or 0)
+    total_tokens = int(raw_usage.get("totalTokenCount") or (prompt_tokens + output_tokens))
+    if total_tokens <= 0:
+        return {}
+    text_in = 0
+    image_in = 0
+    for row in raw_usage.get("promptTokensDetails") or []:
+        if not isinstance(row, dict):
+            continue
+        modality = str(row.get("modality") or "").upper()
+        count = int(row.get("tokenCount") or 0)
+        if modality == "IMAGE":
+            image_in += count
+        elif modality == "TEXT":
+            text_in += count
+    image_out = 0
+    for row in raw_usage.get("candidatesTokensDetails") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("modality") or "").upper() == "IMAGE":
+            image_out += int(row.get("tokenCount") or 0)
+    if image_out == 0 and output_tokens:
+        image_out = output_tokens
+    normalized: dict[str, Any] = {
+        "input_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "raw_usage_metadata": raw_usage,
+    }
+    if text_in or image_in:
+        normalized["input_tokens_details"] = {
+            "text_tokens": text_in,
+            "image_tokens": image_in,
+        }
+    if image_out:
+        normalized["output_tokens_details"] = {"image_tokens": image_out}
+    return normalized
+
+
+def _gemini_moderation_block(data: dict[str, Any]) -> tuple[bool, str, str]:
+    """Return (blocked, code, stage) when Gemini refuses generation for safety."""
+    prompt_feedback = data.get("promptFeedback")
+    if isinstance(prompt_feedback, dict):
+        block_reason = str(prompt_feedback.get("blockReason") or "").strip()
+        if block_reason:
+            return True, block_reason.lower(), "input"
+    for candidate in data.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        finish_reason = str(candidate.get("finishReason") or "").strip().upper()
+        if finish_reason in GEMINI_BLOCK_FINISH_REASONS:
+            return True, finish_reason.lower(), "output"
+    return False, "", ""
+
+
+def _gemini_error_moderation(err_json: dict[str, Any], message: str) -> tuple[bool, str]:
+    err_obj = err_json.get("error") if isinstance(err_json.get("error"), dict) else {}
+    status = str(err_obj.get("status") or "").upper()
+    err_msg = str(err_obj.get("message") or message or "")
+    haystack = f"{status} {err_msg}".upper()
+    for token in ("IMAGE_SAFETY", "PROHIBITED_CONTENT", "SAFETY", "BLOCKLIST", "MODERATION"):
+        if token in haystack:
+            return True, token.lower()
+    return False, ""
+
+
 class GeminiProvider(ImageProvider):
     id = "gemini"
     label = "Gemini"
 
     def generate(self, prompt: str, refs: list[bytes] | None = None) -> bytes:
-        key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        import base64
+        import io
+        import urllib.parse
+
+        from PIL import Image
+
+        key = gemini_api_key()
         allow_stub = os.environ.get("PREPRO_ALLOW_IMAGE_STUBS", "").lower() in (
             "1",
             "true",
@@ -675,14 +908,185 @@ class GeminiProvider(ImageProvider):
                 return StubProvider("gemini", "Gemini").generate(prompt, refs)
             raise ImageProviderError(
                 "Gemini image provider is not configured (set GEMINI_API_KEY). "
-                "Choose OpenAI with a working key, or set PREPRO_ALLOW_IMAGE_STUBS=1 for placeholders."
+                "Add GEMINI_API_KEY to .env or choose another configured image provider."
             )
-        # Real Gemini image API wiring can be added when SDK path is ready.
-        if allow_stub:
-            return StubProvider("gemini", "Gemini").generate(prompt, refs)
-        raise ImageProviderError(
-            "Gemini image generation is not wired yet. Use OpenAI or enable PREPRO_ALLOW_IMAGE_STUBS=1."
+
+        ref_list = [raw for raw in (refs or []) if isinstance(raw, bytes) and raw]
+        request = provider_request("gemini", prompt, len(ref_list))
+        model = str(request["model"])
+        base_url = (
+            os.environ.get("GEMINI_API_BASE_URL") or DEFAULT_GEMINI_API_BASE
+        ).strip() or DEFAULT_GEMINI_API_BASE
+        url = (
+            f"{base_url.rstrip('/')}/models/"
+            f"{urllib.parse.quote(model, safe='')}:generateContent"
         )
+        parts: list[dict[str, Any]] = [{"text": request["prompt"]}]
+        for raw in ref_list:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": _image_mime(raw),
+                        "data": base64.b64encode(raw).decode("ascii"),
+                    }
+                }
+            )
+        image_config: dict[str, Any] = {"aspectRatio": str(request["aspect_ratio"])}
+        if request.get("image_size"):
+            image_config["imageSize"] = str(request["image_size"])
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "imageConfig": image_config,
+            },
+        }
+        timeout = float(os.environ.get("GEMINI_IMAGE_TIMEOUT_S", "120"))
+        try:
+            data = request_json(
+                "POST",
+                url,
+                headers={"x-goog-api-key": key},
+                payload=payload,
+                timeout=timeout,
+            )
+        except HttpError as exc:
+            err_json = exc.json()
+            err_obj = err_json.get("error") if isinstance(err_json.get("error"), dict) else {}
+            err_msg = str(err_obj.get("message") or str(exc))
+            safe_msg = err_msg.replace(key, "[REDACTED]") if key else err_msg
+            record_call(
+                provider="gemini",
+                endpoint=str(request["endpoint"]),
+                model=model,
+                status="error",
+                request=request,
+                error=f"HttpError {exc.status}: {safe_msg[:500]}",
+            )
+            if exc.status == 429:
+                raise ImageProviderError(
+                    "Gemini returned 429. Check API quota, billing, and image-model rate limits.",
+                    code="rate_limit",
+                ) from exc
+            is_mod, mod_code = _gemini_error_moderation(err_json, safe_msg)
+            if is_mod:
+                raise ImageProviderError(
+                    "Gemini blocked the image request during safety moderation; no candidate "
+                    "was produced. Preserve the selected image and retry only with an explicitly "
+                    "non-graphic, non-explicit prompt that keeps the story requirement.",
+                    code=mod_code or "moderation_blocked",
+                    moderation=True,
+                    moderation_stage="input",
+                ) from exc
+            raise ImageProviderError(
+                f"Gemini image generation failed (HTTP {exc.status}): {safe_msg[:400]}"
+            ) from exc
+        except AuditPersistenceError:
+            raise
+        except Exception as exc:
+            safe_exc = str(exc).replace(key, "[REDACTED]") if key else str(exc)
+            record_call(
+                provider="gemini",
+                endpoint=str(request["endpoint"]),
+                model=model,
+                status="error",
+                request=request,
+                error=f"{type(exc).__name__}: {safe_exc[:500]}",
+            )
+            raise ImageProviderError(
+                f"Gemini image generation failed: {type(exc).__name__}: {safe_exc[:400]}"
+            ) from exc
+
+        usage = _gemini_usage_dict(data.get("usageMetadata"))
+        blocked, block_code, block_stage = _gemini_moderation_block(data)
+        if blocked:
+            record_call(
+                provider="gemini",
+                endpoint=str(request["endpoint"]),
+                model=model,
+                status="error",
+                usage=usage,
+                request=request,
+                error=f"moderation_blocked:{block_code}",
+            )
+            raise ImageProviderError(
+                "Gemini blocked the image request during safety moderation; no candidate "
+                "was produced. Preserve the selected image and retry only with an explicitly "
+                "non-graphic, non-explicit prompt that keeps the story requirement.",
+                code=block_code or "moderation_blocked",
+                moderation=True,
+                moderation_stage=block_stage or "output",
+            )
+
+        image_b64 = ""
+        text_notes: list[str] = []
+        for candidate in data.get("candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content")
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict):
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+                    b64 = str(inline.get("data") or "")
+                    if b64 and (not mime or mime.startswith("image/")):
+                        image_b64 = b64
+                        break
+                txt = part.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    text_notes.append(txt.strip())
+            if image_b64:
+                break
+
+        if not image_b64:
+            note = " ".join(text_notes)[:300]
+            detail = f" ({note})" if note else ""
+            record_call(
+                provider="gemini",
+                endpoint=str(request["endpoint"]),
+                model=model,
+                status="error",
+                usage=usage,
+                request=request,
+                error=f"Gemini response contained no image part{detail}",
+            )
+            raise ImageProviderError(f"Gemini response contained no image data{detail}")
+
+        try:
+            raw_img = base64.b64decode(image_b64)
+            with Image.open(io.BytesIO(raw_img)) as img:
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+        except Exception as exc:
+            record_call(
+                provider="gemini",
+                endpoint=str(request["endpoint"]),
+                model=model,
+                status="error",
+                usage=usage,
+                request=request,
+                error=f"Invalid image payload: {type(exc).__name__}: {exc}",
+            )
+            raise ImageProviderError(
+                f"Gemini returned invalid image data: {type(exc).__name__}: {exc}"
+            ) from exc
+
+        record_call(
+            provider="gemini",
+            endpoint=str(request["endpoint"]),
+            model=model,
+            status="completed",
+            usage=usage,
+            request=request,
+        )
+        if is_stub_image_bytes(png_bytes):
+            raise ImageProviderError("Gemini returned a stub-like placeholder")
+        return png_bytes
 
 
 class GrokProvider(ImageProvider):
@@ -841,8 +1245,8 @@ PROVIDERS: dict[str, ImageProvider] = {
     "grok": GrokProvider(),
 }
 
-# OpenAI → Grok → Pollinations → Cursor GenerateImage (agent-fulfilled staging).
-DEFAULT_IMAGE_FALLBACK_CHAIN = ("openai", "grok", "pollinations", "cursor")
+# OpenAI → Gemini → Grok → Pollinations → Cursor GenerateImage (agent-fulfilled staging).
+DEFAULT_IMAGE_FALLBACK_CHAIN = ("openai", "gemini", "grok", "pollinations", "cursor")
 
 # HTTP / local API providers (not the Cursor chat GenerateImage tool).
 HTTP_IMAGE_PROVIDERS = frozenset({"openai", "grok", "pollinations", "gemini"})
@@ -918,6 +1322,7 @@ def generate_with_fallback(
     project_id: str | None = None,
     shot_id: str | None = None,
     allow_cursor: bool = True,
+    require_references: bool = False,
 ) -> tuple[bytes, str, list[str]]:
     """Try providers in order until one returns image bytes.
 
@@ -964,16 +1369,20 @@ def generate_with_fallback(
 
     last_exc: Exception | None = None
     for pid in ordered:
+        if require_references and refs and not provider_request(pid, prompt, len(refs)).get("references_supported"):
+            errors.append(f"{pid}: cannot accept required image references")
+            continue
         provider = get_provider(pid)
         try:
             img = provider.generate(prompt, refs)
-            if pid != "openai":
+            if pid not in ("openai", "gemini"):
+                meta = provider_request(pid, prompt, len(refs or []))
                 record_call(
                     provider=pid,
-                    endpoint=str(provider_request(pid, prompt, len(refs or [])).get("endpoint") or "image.generate"),
-                    model=str(provider_request(pid, prompt, len(refs or [])).get("model") or pid),
+                    endpoint=str(meta.get("endpoint") or "image.generate"),
+                    model=str(meta.get("model") or pid),
                     status="completed",
-                    request=provider_request(pid, prompt, len(refs or [])),
+                    request=meta,
                 )
             if is_stub_image_bytes(img):
                 errors.append(f"{pid}: stub placeholder")
@@ -986,7 +1395,7 @@ def generate_with_fallback(
             # same request around it through another provider or Cursor handoff.
             if exc.moderation:
                 raise
-            if pid != "openai":
+            if pid not in ("openai", "gemini"):
                 meta = provider_request(pid, prompt, len(refs or []))
                 record_call(
                     provider=pid,
@@ -1019,11 +1428,16 @@ def generate_with_fallback(
         ) from last_exc
 
     detail = "; ".join(errors) if errors else "no providers configured"
+    if require_references and refs:
+        raise ImageProviderError(
+            f"No provider could use the required references ({detail}). "
+            "Configure GPT Image or Gemini image generation."
+        ) from last_exc
     hint = (
-        "Set OPENAI_API_KEY and/or XAI_API_KEY, or run from Cursor agent "
+        "Set OPENAI_API_KEY, GEMINI_API_KEY, and/or XAI_API_KEY, or run from Cursor agent "
         "so GenerateImage can fulfill the cursor fallback queue."
         if want_cursor
-        else "Set OPENAI_API_KEY and/or XAI_API_KEY, or rely on Pollinations."
+        else "Set OPENAI_API_KEY, GEMINI_API_KEY, and/or XAI_API_KEY, or rely on Pollinations."
     )
     raise ImageProviderError(
         f"All image providers failed ({detail}). {hint}"
@@ -1036,7 +1450,7 @@ def heuristic_verify(checklist: list[dict[str, Any]], prompt: str) -> list[dict[
     for item in checklist:
         row = dict(item)
         row["pass"] = False if row.get("required") else None
-        row["notes"] = "Not visually verified — human review or OPENAI_API_KEY vision verification required"
+        row["notes"] = "Not visually verified — human review or OPENAI_API_KEY / GEMINI_API_KEY vision verification required"
         out.append(row)
     return out
 
@@ -1067,16 +1481,20 @@ def vision_verify_with_receipt(
     if offline_mode():
         results = heuristic_verify(checklist, prompt)
         return results, {**request, "status": "offline", "raw_response": None}
-    key = os.environ.get("OPENAI_API_KEY")
-    if not key:
+    verifier_provider = str(request.get("provider") or "unavailable")
+    if verifier_provider not in ("openai", "gemini"):
         results = heuristic_verify(checklist, prompt)
         return results, {**request, "status": "unavailable", "raw_response": None}
+    image_detail = (
+        "high"
+        if verifier_provider == "gemini" and request["image_detail"] == "original"
+        else request["image_detail"]
+    )
     try:
         import base64
         import json
-        from openai import OpenAI
 
-        client = OpenAI(api_key=key)
+        client = build_chat_client(verifier_provider)
         content: list[dict[str, Any]] = [
             {"type": "text", "text": request["prompt"]},
             {"type": "text", "text": "Image 1: generated candidate under evaluation."},
@@ -1085,7 +1503,7 @@ def vision_verify_with_receipt(
                 "image_url": {
                     "url": "data:image/png;base64,"
                     + base64.b64encode(image_bytes).decode("ascii"),
-                    "detail": request["image_detail"],
+                    "detail": image_detail,
                 },
             },
         ]
@@ -1102,24 +1520,32 @@ def vision_verify_with_receipt(
                         "image_url": {
                             "url": f"data:{_image_mime(raw, str(record.get('path') or ''))};base64,"
                             + base64.b64encode(raw).decode("ascii"),
-                            "detail": request["image_detail"],
+                            "detail": image_detail,
                         },
                     },
                 ]
             )
-        resp = client.chat.completions.create(
-            model=request["model"],
-            messages=[
+        create_kwargs: dict[str, Any] = {
+            "model": request["model"],
+            "messages": [
                 {
                     "role": "user",
                     "content": content,
                 }
             ],
-            response_format=request["response_format"],
-            max_tokens=request["max_tokens"],
-        )
+            "response_format": request["response_format"],
+            "max_tokens": request["max_tokens"],
+        }
+        try:
+            resp = client.chat.completions.create(**create_kwargs)
+        except Exception as exc:
+            if verifier_provider == "gemini" and is_schema_bad_request(exc):
+                create_kwargs["response_format"] = {"type": "json_object"}
+                resp = client.chat.completions.create(**create_kwargs)
+            else:
+                raise
         record_call(
-            provider="openai",
+            provider=verifier_provider,
             endpoint="chat.completions",
             model=str(request["model"]),
             status="completed",
@@ -1127,12 +1553,12 @@ def vision_verify_with_receipt(
             request={
                 "checklist_items": len(checklist),
                 "max_tokens": request["max_tokens"],
-                "response_format": request["response_format"],
+                "response_format": create_kwargs["response_format"],
                 "image_bytes": len(image_bytes),
                 "reference_count": len(references),
                 "reference_bytes": sum(len(record["bytes"]) for record in references),
                 "reference_roles": reference_roles,
-                "image_detail": request["image_detail"],
+                "image_detail": image_detail,
             },
         )
         raw = resp.choices[0].message.content or "{}"
@@ -1153,6 +1579,8 @@ def vision_verify_with_receipt(
             out.append(row)
         return out, {
             **request,
+            "image_detail": image_detail,
+            "response_format": create_kwargs["response_format"],
             "status": "incomplete" if missing_ids else "completed",
             "missing_criterion_ids": missing_ids,
             "raw_response": raw,
@@ -1161,7 +1589,7 @@ def vision_verify_with_receipt(
         raise
     except Exception as exc:
         record_call(
-            provider="openai",
+            provider=verifier_provider,
             endpoint="chat.completions",
             model=str(request["model"]),
             status="error",
@@ -1173,7 +1601,7 @@ def vision_verify_with_receipt(
                 "reference_count": len(references),
                 "reference_bytes": sum(len(record["bytes"]) for record in references),
                 "reference_roles": reference_roles,
-                "image_detail": request["image_detail"],
+                "image_detail": image_detail,
             },
             error=f"{type(exc).__name__}: {exc}",
         )
@@ -1182,6 +1610,7 @@ def vision_verify_with_receipt(
             row["notes"] = f"Vision verification failed: {type(exc).__name__}; human review required"
         return out, {
             **request,
+            "image_detail": image_detail,
             "status": "error",
             "raw_response": None,
             "error": f"{type(exc).__name__}: {exc}",

@@ -51,12 +51,18 @@ def estimate_speech_seconds(text: str) -> float:
 def clip_duration(shot: dict[str, Any], mode: str, tts_seconds: float | None = None) -> int:
     rules = motion_rules()
     lo, hi = int(rules.get("min_duration_s") or 4), int(rules.get("max_duration_s") or 30)
-    if mode in ("overlay", "lipsync") and tts_seconds:
-        raw = float(rules.get("overlay_offset_s") or 0.4) + tts_seconds + float(rules.get("overlay_tail_s") or 0.6)
+    if mode in ("overlay", "lipsync") and tts_seconds and math.isfinite(tts_seconds):
+        raw = float(rules.get("overlay_offset_s") or 0.4) + float(tts_seconds) + float(rules.get("overlay_tail_s") or 0.6)
     elif shot.get("dialogue"):
         raw = estimate_speech_seconds(shot["dialogue"]) + float(rules.get("speech_padding_s") or 1.0)
     else:
-        raw = float(shot.get("duration_s") or rules.get("action_default_s") or 4)
+        try:
+            raw_dur = float(shot.get("duration_s") or 0.0)
+        except (TypeError, ValueError):
+            raw_dur = 0.0
+        raw = raw_dur if raw_dur and math.isfinite(raw_dur) else float(rules.get("action_default_s") or 4)
+    if not math.isfinite(raw):
+        raw = float(lo)
     return int(min(hi, max(lo, math.ceil(raw))))
 
 
@@ -140,8 +146,11 @@ def select_audio_mode(
             return "overlay", "speaker is not on screen to lip-sync"
         return "lipsync", "requested (experimental)"
     if requested in ("swap", "overlay"):
-        if requested == "swap" and not swap_supported(language):
-            return "overlay", "voice swap does not support this language"
+        if requested == "swap":
+            if not swap_supported(language):
+                return "overlay", "voice swap does not support this language"
+            if is_off_screen_line(shot) or (cid and cid not in resolve_active_character_ids(bundle, shot)):
+                return "overlay", "speaker is not on screen to lip-sync"
         return requested, "requested"
     if is_off_screen_line(shot):
         return "overlay", "off-screen or voice-over line"

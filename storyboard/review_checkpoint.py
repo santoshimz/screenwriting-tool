@@ -791,12 +791,19 @@ def _load_generation_permits(root: Path) -> dict[str, Any]:
 def _reap_generation_permits(
     data: dict[str, Any], *, reference: datetime, ttl_seconds: int
 ) -> None:
-    cutoff = reference - timedelta(seconds=ttl_seconds)
-    data["holders"] = [
-        holder
-        for holder in data.get("holders") or []
-        if holder.get("acquired_at") and _parse_utc(holder["acquired_at"]) >= cutoff
-    ]
+    kept: list[dict[str, Any]] = []
+    for holder in data.get("holders") or []:
+        acquired_at = holder.get("acquired_at")
+        if not acquired_at:
+            continue
+        raw_holder_ttl = holder.get("ttl_seconds")
+        try:
+            holder_ttl = float(raw_holder_ttl) if raw_holder_ttl is not None else float(ttl_seconds)
+        except (TypeError, ValueError):
+            holder_ttl = float(ttl_seconds)
+        if holder_ttl > 0 and _parse_utc(acquired_at) >= reference - timedelta(seconds=holder_ttl):
+            kept.append(holder)
+    data["holders"] = kept
 
 
 def acquire_pilot_generation_permit(
@@ -842,6 +849,7 @@ def acquire_pilot_generation_permit(
                     "beat_id": beat_id,
                     "lane_id": lane_id,
                     "acquired_at": utc_now(),
+                    "ttl_seconds": ttl_seconds,
                 }
             )
             acquired = True
@@ -863,6 +871,8 @@ def release_pilot_generation_permit(
     ttl_seconds: int = GENERATION_PERMIT_TTL_SECONDS,
 ) -> dict[str, Any]:
     """Release a physical generation permit, including after failed calls."""
+    if ttl_seconds <= 0:
+        raise ValueError("generation permit TTL must be positive")
     _, _, root = _pilot_paths(project_id)
     with _pilot_lock(root):
         data = _load_generation_permits(root)
@@ -917,10 +927,16 @@ def acquire_pilot_reconciler_lease(
             except (OSError, ValueError, json.JSONDecodeError):
                 lease = {}
         acquired_at = lease.get("acquired_at")
+        raw_stored_ttl = lease.get("ttl_seconds")
+        try:
+            stored_ttl = float(raw_stored_ttl) if raw_stored_ttl is not None else float(ttl_seconds)
+        except (TypeError, ValueError):
+            stored_ttl = 0.0
         active = bool(
             acquired_at
+            and stored_ttl > 0
             and _parse_utc(acquired_at)
-            >= datetime.now(timezone.utc) - timedelta(seconds=ttl_seconds)
+            >= datetime.now(timezone.utc) - timedelta(seconds=stored_ttl)
         )
         if active and lease.get("run_id") != run:
             return {"acquired": False, "holder": lease, "ttl_seconds": ttl_seconds}

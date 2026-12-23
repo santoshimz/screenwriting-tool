@@ -145,6 +145,32 @@ Full configuration, Docker, and Railway instructions are in [docs/DEPLOYMENT.htm
 
 ---
 
+## Gemini and storyboard continuity
+
+Set `GEMINI_API_KEY` in your local environment. Keep credentials out of git.
+Select Gemini in the Generate panel or set `PREPRO_DEFAULT_IMAGE_PROVIDER=gemini`.
+Use `PREPRO_LLM_PROVIDER=gemini` for planning and verification. In auto mode
+the text client prefers OpenAI when both keys are available. See `.env.example`
+for the image fallback order and model defaults. Fallback calls can incur charges.
+
+- `GEMINI_IMAGE_MODEL` and `GEMINI_IMAGE_ASPECT_RATIO` control still generation.
+- `GEMINI_VERIFY_MODEL` controls still and sequence verification. Sequence reviews
+  with a vision request create a separate cost audit run and return `audit_run_id`.
+- `GEMINI_PLANNER_MODEL` overrides the planner model. Estimated costs depend
+  on the configured pricing table and available provider usage data.
+
+Select **Generate anchors first** to render establishing shots and continuity
+milestones before the other missing shots in the selected scene. Leave it off
+for script order. Python callers can use `generate_batch(..., two_wave=True)`.
+An empty list selects nothing. Omitting the list selects the whole project.
+
+For local checks, install `hypothesis`, `z3-solver` and `httpx` alongside the
+requirements. Run `python -m unittest evals.e2e.test_e2e_local` for the offline
+workflow and `python evals/formal/run_evals.py --check-mutations` for the
+formal evaluations. Mutation checks deliberately reintroduce faults in the
+models and fail if the checks cannot detect them. The original findings in
+`evals/formal/FINDINGS.md` describe the baseline commit.
+
 ## Top-level layout
 
 Plain Python, JSON playbooks, and vanilla HTML/CSS/JS — no database and no frontend build step.
